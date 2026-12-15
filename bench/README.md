@@ -42,6 +42,7 @@ SERVERS="nginx-fpm hyperphp-process" WORKERS=24 DURATION=30s bench/micro.sh
 | `WORKERS`, `DURATION`, `WARMUP` | `16`, `10s`, `2s` |
 | `SERVER_CPUS`, `CLIENT_CPUS` | `0-11`, `12-15` |
 | `HYPERPHP_THREADS`, `HYPERPHP_PROCESS`, `FRANKENPHP` | the paths above |
+| `HYPERPHP_ARGS` | more hyperphp options, as `-d opcache.jit=tracing` |
 
 The results go to `bench/.run/*.csv`, the logs of the servers to `bench/.run/logs/`.
 
@@ -71,6 +72,18 @@ rendering dominates the page: there the servers are close.
 
 24 workers instead of 16 change nothing (±5 %): these routes only use the CPU, which 16 workers
 already fill.
+
+With the JIT (`HYPERPHP_ARGS="-d opcache.jit=tracing -d opcache.jit_buffer_size=128M"`), hyperphp
+threads worker only:
+
+| Route, concurrency | JIT off | JIT on |
+|---|---|---|
+| `/hello`, 16 | 48 904 | 54 788 (+12 %) |
+| `/hello`, 128 | 68 606 (5.3 ms) | 81 158 (4.6 ms), +18 % |
+| `/api/products`, 16 | 36 863 | 41 959 (+14 %) |
+| `/api/products`, 128 | 48 689 (6.2 ms) | 56 623 (5.7 ms), +16 % |
+| `/products` (Twig), 16 | 11 117 | 15 954 (+44 %) |
+| `/products` (Twig), 128 | 12 394 (15 ms) | 17 344 (11 ms), +40 % |
 
 ### Micro
 

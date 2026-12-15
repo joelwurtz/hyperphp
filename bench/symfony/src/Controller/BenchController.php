@@ -43,6 +43,8 @@ final class BenchController extends AbstractController
             'opcache_validate_timestamps' => ini_get('opcache.validate_timestamps'),
             'opcache_preload' => ini_get('opcache.preload') ?: null,
             'jit' => ini_get('opcache.jit'),
+            'jit_on' => $status['jit']['on'] ?? false,
+            'jit_buffer_used' => isset($status['jit']) ? $status['jit']['buffer_size'] - $status['jit']['buffer_free'] : null,
             'realpath_cache_size' => ini_get('realpath_cache_size'),
             'memory_limit' => ini_get('memory_limit'),
             'xdebug' => \extension_loaded('xdebug'),

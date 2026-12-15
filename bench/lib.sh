@@ -27,6 +27,8 @@ PORT=${PORT:-18300}
 HYPERPHP_THREADS=${HYPERPHP_THREADS:-$REPO/target/zts/release/hyperphp}
 HYPERPHP_PROCESS=${HYPERPHP_PROCESS:-$REPO/target/release/hyperphp}
 FRANKENPHP=${FRANKENPHP:-$RUN/bin/frankenphp}
+# More hyperphp options, as `-d opcache.jit=tracing`.
+read -r -a HYPERPHP_ARGS <<< "${HYPERPHP_ARGS:-}"
 NGINX_CONF_DIR=${NGINX_CONF_DIR:-/etc/nginx}
 
 SERVERS=${SERVERS:-nginx-fpm frankenphp frankenphp-worker hyperphp-threads hyperphp-threads-worker hyperphp-process hyperphp-process-worker}
@@ -135,13 +137,13 @@ start_server() {
     frankenphp-worker)
       "${cpus[@]}" "$FRANKENPHP" run --config "$RUN/Caddyfile.worker" --adapter caddyfile > "$log" 2>&1 & ;;
     hyperphp-threads)
-      "${cpus[@]}" "$HYPERPHP_THREADS" "$APP_ROOT" -l "127.0.0.1:$PORT" --mode threads -w "$WORKERS" --io-threads 4 > "$log" 2>&1 & ;;
+      "${cpus[@]}" "$HYPERPHP_THREADS" "$APP_ROOT" -l "127.0.0.1:$PORT" --mode threads -w "$WORKERS" --io-threads 4 "${HYPERPHP_ARGS[@]}" > "$log" 2>&1 & ;;
     hyperphp-threads-worker)
-      "${cpus[@]}" "$HYPERPHP_THREADS" "$APP_ROOT" -l "127.0.0.1:$PORT" --mode threads -w "$WORKERS" --io-threads 4 --worker "$HP_WORKER" > "$log" 2>&1 & ;;
+      "${cpus[@]}" "$HYPERPHP_THREADS" "$APP_ROOT" -l "127.0.0.1:$PORT" --mode threads -w "$WORKERS" --io-threads 4 --worker "$HP_WORKER" "${HYPERPHP_ARGS[@]}" > "$log" 2>&1 & ;;
     hyperphp-process)
-      "${cpus[@]}" "$HYPERPHP_PROCESS" "$APP_ROOT" -l "127.0.0.1:$PORT" --mode process -w "$WORKERS" --io-threads 4 > "$log" 2>&1 & ;;
+      "${cpus[@]}" "$HYPERPHP_PROCESS" "$APP_ROOT" -l "127.0.0.1:$PORT" --mode process -w "$WORKERS" --io-threads 4 "${HYPERPHP_ARGS[@]}" > "$log" 2>&1 & ;;
     hyperphp-process-worker)
-      "${cpus[@]}" "$HYPERPHP_PROCESS" "$APP_ROOT" -l "127.0.0.1:$PORT" --mode process -w "$WORKERS" --io-threads 4 --worker "$HP_WORKER" > "$log" 2>&1 & ;;
+      "${cpus[@]}" "$HYPERPHP_PROCESS" "$APP_ROOT" -l "127.0.0.1:$PORT" --mode process -w "$WORKERS" --io-threads 4 --worker "$HP_WORKER" "${HYPERPHP_ARGS[@]}" > "$log" 2>&1 & ;;
     *)
       echo "unknown server $server" >&2
       return 1 ;;
