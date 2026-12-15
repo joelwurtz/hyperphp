@@ -69,15 +69,25 @@ Both modes stop gracefully on `SIGTERM`, `SIGINT` or `SIGQUIT`: the requests in 
 hyperphp [ROOT] [--listen ADDR]... [--mode auto|threads|process] [--workers N]
          [--io-threads N] [--max-requests N] [--queue-size N] [--queue-timeout 30s]
          [--body-buffer-size BYTES] [--fallback index.php] [--index index.php]
-         [-c php.ini] [-d name=value]... [--shutdown-timeout 30s] [--debug]
+         [-c php.ini | -n] [-d name=value]... [--shutdown-timeout 30s] [--debug]
 ```
 
 `--listen` takes `host:port`, `:port` or `unix:/path`.
+
+PHP finds its php.ini as with the other SAPIs: `PHPRC`, then the configuration path PHP was built
+with, plus the `.ini` files of its scan directory (`PHP_INI_SCAN_DIR`). `-c` gives another
+php.ini, `-n` loads none, and `-d` entries win over the php.ini.
 
 ## Build
 
 hyperphp links the `libphp` of `PHP_CONFIG` (or `php-config` on `PATH`). That PHP must be built
 with `--enable-embed`, and with `--enable-zts` for `threads` mode.
+
+With the PHP of the system (`php-embed` on Arch, `libphp-embed` on Debian), a plain `cargo build`
+is enough. hyperphp then runs the same PHP as php-fpm: it loads the same php.ini, the `.ini` files
+of the same scan directory, and the same shared extensions.
+
+A PHP installed elsewhere needs its library path:
 
 ```sh
 PHP_CONFIG=/opt/php-zts/bin/php-config \

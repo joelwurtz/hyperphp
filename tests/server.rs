@@ -26,6 +26,8 @@ impl Server {
         let mut child = Command::new(env!("CARGO_BIN_EXE_hyperphp"))
             .arg(&root)
             .args(["--listen", &format!("127.0.0.1:{port}"), "--mode", mode])
+            // Without the php.ini of the host, unless the test gives one.
+            .args(if args.contains(&"-c") { &[][..] } else { &["-n"][..] })
             .args(args)
             .stderr(Stdio::piped())
             .stdout(Stdio::piped())
@@ -459,4 +461,24 @@ fn graceful_stop_finishes_the_requests_in_flight() {
         let status = server.child.wait().unwrap();
         assert!(status.success(), "{mode}: {status}\n{}", server.log());
     }
+}
+
+#[test]
+fn php_ini() {
+    let ini = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/php.ini");
+    let server = Server::start(
+        "process",
+        &["--workers", "1", "-c", ini.to_str().unwrap(), "-d", "memory_limit=96M"],
+    );
+    let ini: serde_json::Value = server.json("/ini.php");
+
+    assert!(ini["loaded"].as_str().unwrap().ends_with("tests/fixtures/php.ini"));
+    assert_eq!(ini["precision"], "7", "set by the php.ini");
+    assert_eq!(ini["memory_limit"], "96M", "`-d` wins over the php.ini");
+
+    let server = Server::start("process", &["--workers", "1"]);
+    let ini: serde_json::Value = server.json("/ini.php");
+
+    assert_eq!(ini["loaded"], false, "`-n` loads no php.ini");
+    assert_eq!(ini["precision"], "14");
 }

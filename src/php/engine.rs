@@ -29,6 +29,7 @@ impl Engine {
         let mut module = Box::new(sapi::build_module()?);
         // As the CLI does: a php.ini in the working directory is not loaded.
         module.php_ini_ignore_cwd = 1;
+        module.php_ini_ignore = i32::from(config.no_php_ini);
 
         if let Some(path) = &config.php_ini {
             module.php_ini_path_override = CString::new(path.as_os_str().as_encoded_bytes())?.into_raw();

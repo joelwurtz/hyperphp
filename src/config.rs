@@ -63,9 +63,15 @@ pub struct Config {
     #[arg(long, default_value = "index.php")]
     pub index: String,
 
-    /// Path to a php.ini file.
-    #[arg(short = 'c', long = "php-ini")]
+    /// Path to a php.ini file, or to the directory of one. By default PHP looks for it as the
+    /// other SAPIs do (`PHPRC`, then the configuration path PHP was built with), and loads the
+    /// `.ini` files of its scan directory (`PHP_INI_SCAN_DIR`).
+    #[arg(short = 'c', long = "php-ini", conflicts_with = "no_php_ini")]
     pub php_ini: Option<PathBuf>,
+
+    /// Load no php.ini file.
+    #[arg(short = 'n', long)]
+    pub no_php_ini: bool,
 
     /// INI entry `name=value`. Repeatable.
     #[arg(short = 'd', long = "define", value_name = "NAME=VALUE")]
