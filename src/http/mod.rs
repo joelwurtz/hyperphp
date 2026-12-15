@@ -43,6 +43,8 @@ pub struct App {
     pub resolver: Resolver,
     pub document_root: String,
     pub jobs: flume::Sender<Job>,
+    /// The worker script, filename and URL path, in worker mode.
+    pub worker: Option<(std::path::PathBuf, String)>,
     pub gate: Option<Arc<Gate>>,
     pub queue_timeout: Duration,
     pub body_buffer_size: usize,
@@ -62,7 +64,20 @@ impl App {
         conn: &ConnInfo,
         permit: Option<Permit>,
     ) -> Response<ResponseBody> {
-        match self.resolver.resolve(request.uri().path()) {
+        let target = self.resolver.resolve(request.uri().path());
+
+        if let Some((filename, name)) = &self.worker
+            && matches!(target, Target::Php(_) | Target::NotFound)
+        {
+            let script = Script {
+                filename: filename.clone(),
+                name: name.clone(),
+                path_info: String::new(),
+            };
+            return self.php(request, conn, script, permit).await;
+        }
+
+        match target {
             Target::Php(script) => self.php(request, conn, script, permit).await,
             Target::Static(path) => static_files::serve(&request, &path).await,
             Target::NotFound => status(StatusCode::NOT_FOUND),

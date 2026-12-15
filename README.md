@@ -48,6 +48,37 @@ accept thread ──round robin──> HTTP threads (one tokio current-thread ru
 
 Both modes stop gracefully on `SIGTERM`, `SIGINT` or `SIGQUIT`: the requests in flight finish.
 
+## Worker mode
+
+`--worker public/index.php` starts the script once per PHP worker (a thread in `threads` mode, a
+process in `process` mode), so it can boot an application once and serve many requests with it.
+Every request that is not a static file goes to it.
+
+```php
+<?php
+
+$kernel = boot_the_application(); // once per worker
+
+$handler = static function () use ($kernel): void {
+    // $_SERVER, $_GET, $_POST, $_COOKIE, $_FILES and php://input are those of the current request
+    $kernel->handle();
+};
+
+while (hyperphp_handle_request($handler)) {
+    gc_collect_cycles(); // between two requests: output here goes to the log
+}
+```
+
+- `hyperphp_handle_request()` waits for a request, runs the handler and sends the response. It
+  returns `false` when the server stops. The waiting time does not count in `max_execution_time`.
+- Headers, status, output buffers and superglobals start fresh for each request. The variables,
+  objects and static properties of the script stay.
+- When the handler throws or hits a fatal error, PHP writes the error into the response, as for a
+  script, and the script ends. hyperphp starts it again. A script that catches the exception goes
+  on, and its next call sends the response.
+- `exit()` ends the script normally, and it starts again.
+- INI changes (`ini_set`) stay from one request to the next.
+
 ## Requests and responses
 
 - Each request is a full PHP request (`php_request_startup` … `php_request_shutdown`), as with
@@ -69,7 +100,7 @@ Both modes stop gracefully on `SIGTERM`, `SIGINT` or `SIGQUIT`: the requests in 
 hyperphp [ROOT] [--listen ADDR]... [--mode auto|threads|process] [--workers N]
          [--io-threads N] [--max-requests N] [--queue-size N] [--queue-timeout 30s]
          [--body-buffer-size BYTES] [--fallback index.php] [--index index.php]
-         [-c php.ini | -n] [-d name=value]... [--shutdown-timeout 30s] [--debug]
+         [--worker script.php] [-c php.ini | -n] [-d name=value]... [--shutdown-timeout 30s] [--debug]
 ```
 
 `--listen` takes `host:port`, `:port` or `unix:/path`.

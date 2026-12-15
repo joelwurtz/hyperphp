@@ -208,6 +208,9 @@ fn status_headers_and_cookies() {
         assert_eq!(response.headers()["content-length"], "6");
         assert_eq!(response.text().unwrap(), "status");
 
+        // The status of a request does not stay for the next one on the same worker.
+        assert_eq!(server.get("/nothing.php").status(), 200, "{mode}");
+
         let response = client().head(server.url("/status.php")).send().unwrap();
         assert_eq!(response.status(), 200);
         assert_eq!(response.text().unwrap(), "");
@@ -481,4 +484,174 @@ fn php_ini() {
 
     assert_eq!(ini["loaded"], false, "`-n` loads no php.ini");
     assert_eq!(ini["precision"], "14");
+}
+
+fn worker_args(workers: &'static str) -> Vec<&'static str> {
+    vec!["--workers", workers, "--worker", "../worker/worker.php"]
+}
+
+#[test]
+fn worker_keeps_its_state_and_resets_the_request() {
+    for mode in modes() {
+        let server = Server::start(mode, &worker_args("1"));
+
+        let first = server.json("/state?a=1");
+        let second: serde_json::Value = client()
+            .post(server.url("/state?b=2"))
+            .header("Cookie", "k=v")
+            .header("X-Custom", "hey")
+            .form(&[("p", "1")])
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+
+        assert_eq!(first["count"], 1, "{mode}");
+        assert_eq!(second["count"], 2, "{mode}: the worker keeps its state");
+        assert_eq!(first["boot"], second["boot"]);
+        assert!(first["script_name"].as_str().unwrap().ends_with("worker/worker.php"));
+
+        assert_eq!(first["method"], "GET");
+        assert_eq!(first["get"], serde_json::json!({"a": "1"}));
+        assert_eq!(first["cookie"], serde_json::json!([]));
+        assert_eq!(first["header"], serde_json::Value::Null);
+
+        assert_eq!(second["method"], "POST");
+        assert_eq!(second["uri"], "/state?b=2");
+        assert_eq!(second["get"], serde_json::json!({"b": "2"}), "{mode}: $_GET is rebuilt");
+        assert_eq!(second["post"], serde_json::json!({"p": "1"}));
+        // `variables_order` is `EGPCS` without a php.ini: `$_REQUEST` has the cookies too.
+        assert_eq!(second["request"], serde_json::json!({"b": "2", "p": "1", "k": "v"}));
+        assert_eq!(second["cookie"], serde_json::json!({"k": "v"}));
+        assert_eq!(second["input"], "p=1");
+        assert_eq!(second["header"], "hey", "{mode}: $_SERVER is rebuilt");
+
+        // The response of a request does not leak into the next one.
+        let response = server.get("/headers");
+        assert_eq!(response.status(), 201);
+        assert_eq!(response.headers()["x-only-here"], "1");
+        assert_eq!(response.headers()["set-cookie"], "c=v");
+        assert_eq!(response.text().unwrap(), "headers");
+
+        let response = server.get("/state");
+        assert_eq!(response.status(), 200, "{mode}");
+        assert!(!response.headers().contains_key("x-only-here"));
+        assert!(!response.headers().contains_key("set-cookie"));
+        // The output between two requests is in no response.
+        assert_eq!(response.json::<serde_json::Value>().unwrap()["count"], 4);
+
+        assert_eq!(
+            server.get("/ob").text().unwrap(),
+            "buffered",
+            "{mode}: open buffers are sent"
+        );
+        assert_eq!(server.get("/large").bytes().unwrap().len(), 200_000);
+        assert!(server.log().contains("worker booted"));
+        assert!(server.log().contains("between requests"));
+    }
+}
+
+#[test]
+fn worker_starts_again_after_a_failure() {
+    for mode in modes() {
+        let server = Server::start(mode, &worker_args("1"));
+        let boot = server.json("/state")["boot"].clone();
+
+        // An uncaught exception ends the script. PHP writes it into the response, as for a script.
+        let error = server.get("/fatal").text().unwrap();
+        assert!(error.starts_with("before"), "{mode}: {error}");
+        assert!(error.contains("Uncaught Error: Call to undefined function undefined_function()"));
+        let after = server.json("/state");
+        assert_eq!(after["count"], 1, "{mode}: the worker started again");
+        assert_ne!(after["boot"], boot);
+
+        let exception = server.get("/exception");
+        assert_eq!(exception.status(), 500, "{mode}: nothing was sent before the exception");
+        assert!(exception.text().unwrap().contains("Uncaught RuntimeException: boom"));
+        assert_eq!(server.json("/state")["count"], 1);
+
+        // A fatal error (bailout) too.
+        let oom = server.get("/oom").text().unwrap();
+        assert!(oom.starts_with("before"), "{mode}: {oom}");
+        assert!(oom.contains("Allowed memory size of 16777216 bytes exhausted"));
+        assert_eq!(server.json("/state")["count"], 1);
+
+        // An exception the script catches: the script goes on.
+        let state = server.json("/state");
+        let caught = server.get("/caught");
+        assert_eq!(caught.status(), 200, "{mode}: sent with the output");
+        assert_eq!(caught.text().unwrap(), "partial");
+        let after = server.json("/state");
+        assert_eq!(after["boot"], state["boot"], "{mode}: the worker did not start again");
+        assert_eq!(after["count"], state["count"].as_u64().unwrap() + 2);
+        assert!(server.log().contains("caught: caught by the script"));
+
+        let exit = server.get("/exit");
+        assert_eq!(exit.status(), 200, "{mode}: exit() is not an error");
+        assert_eq!(exit.headers()["x-exit"], "yes");
+        assert_eq!(exit.text().unwrap(), "bye");
+        assert_eq!(server.json("/state")["count"], 1);
+
+        let start = Instant::now();
+        let timeout = server.get("/timeout").text().unwrap();
+        assert!(
+            timeout.contains("Maximum execution time of 1 second exceeded"),
+            "{mode}: {timeout}"
+        );
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert_eq!(server.json("/state")["count"], 1);
+    }
+}
+
+#[test]
+fn worker_waits_without_a_time_limit() {
+    for mode in modes() {
+        let server = Server::start(
+            mode,
+            &[
+                "--workers",
+                "1",
+                "--worker",
+                "../worker/worker.php",
+                "-d",
+                "max_execution_time=1",
+            ],
+        );
+        let boot = server.json("/state")["boot"].clone();
+
+        // Longer than the time limit, between two requests.
+        std::thread::sleep(Duration::from_millis(1500));
+
+        assert_eq!(
+            server.json("/state")["boot"],
+            boot,
+            "{mode}: the worker did not time out while waiting"
+        );
+    }
+}
+
+#[test]
+fn worker_mode_routing() {
+    let server = Server::start("process", &worker_args("1"));
+
+    assert_eq!(server.get("/static.txt").text().unwrap(), "hello static\n");
+    // A PHP file of the root goes to the worker, it does not run on its own.
+    assert_eq!(server.json("/info.php")["uri"], "/info.php");
+    assert_eq!(server.json("/no/such/page")["uri"], "/no/such/page");
+}
+
+#[test]
+fn worker_processes_are_recycled() {
+    let mut args = worker_args("2");
+    args.extend(["--max-requests", "3"]);
+    let server = Server::start("process", &args);
+    let mut pids = std::collections::HashMap::new();
+
+    for _ in 0..20 {
+        let state = server.json("/state");
+        *pids.entry(state["pid"].as_u64().unwrap()).or_insert(0) += 1;
+        assert!(state["count"].as_u64().unwrap() <= 3);
+    }
+
+    assert!(pids.values().all(|&count| count <= 3), "{pids:?}");
 }

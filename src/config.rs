@@ -59,6 +59,11 @@ pub struct Config {
     #[arg(long, default_value = "index.php")]
     pub fallback: String,
 
+    /// Worker script: started once per PHP worker, it serves the requests in a loop with
+    /// `hyperphp_handle_request()`. Every request that is not a static file goes to it.
+    #[arg(long)]
+    pub worker: Option<PathBuf>,
+
     /// Index file of a directory.
     #[arg(long, default_value = "index.php")]
     pub index: String,

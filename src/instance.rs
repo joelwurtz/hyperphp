@@ -14,7 +14,7 @@ use crate::{
     config::Config,
     http::{App, resolve::Resolver},
     listener::Listener,
-    php::worker::{self, WorkerHooks},
+    php::worker::{self, WorkerHooks, WorkerScript},
     server::{Server, ServerOptions, gate::Gate},
     signals,
 };
@@ -40,6 +40,7 @@ pub fn run(config: &Config, root: &Path, listeners: &[Listener], options: &Insta
             Box::new(move || shutdown.cancel())
         },
         served: AtomicU64::new(0),
+        worker: worker_script(config, root),
     });
 
     let php = match options.php_workers {
@@ -57,6 +58,7 @@ pub fn run(config: &Config, root: &Path, listeners: &[Listener], options: &Insta
         resolver: Resolver::new(root.to_path_buf(), config.index.clone(), Some(config.fallback.clone())),
         document_root: root.to_string_lossy().into_owned(),
         jobs,
+        worker: hooks.worker.as_ref().map(|w| (w.path.clone(), w.name.clone())),
         gate: options.gate.then(|| Gate::new(options.php_workers.max(1))),
         queue_timeout: config.queue_timeout,
         body_buffer_size: config.body_buffer_size,
@@ -110,7 +112,7 @@ pub fn run(config: &Config, root: &Path, listeners: &[Listener], options: &Insta
     };
 
     if options.php_workers == 0 {
-        worker::work(&queue, &hooks);
+        worker::work(queue.clone(), hooks.clone());
     }
     drop(queue);
 
@@ -120,4 +122,19 @@ pub fn run(config: &Config, root: &Path, listeners: &[Listener], options: &Insta
     let _ = stop.join();
 
     0
+}
+
+fn worker_script(config: &Config, root: &Path) -> Option<WorkerScript> {
+    let path = config.worker.as_ref()?;
+    let filename = root.join(path);
+    let name = filename
+        .strip_prefix(root)
+        .map_or_else(|_| String::from("/"), |relative| format!("/{}", relative.display()));
+
+    Some(WorkerScript {
+        filename: std::ffi::CString::new(filename.as_os_str().as_encoded_bytes()).ok()?,
+        path: filename,
+        name,
+        document_root: root.to_string_lossy().into_owned(),
+    })
 }

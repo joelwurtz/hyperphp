@@ -49,7 +49,7 @@ impl Engine {
             sapi_startup(&raw mut *module);
             module.ini_entries = ini_entries.as_ptr().cast_mut();
 
-            if php_module_startup(&raw mut *module, ptr::null_mut()) != ZEND_RESULT_CODE_SUCCESS {
+            if php_module_startup(&raw mut *module, super::module::entry()) != ZEND_RESULT_CODE_SUCCESS {
                 return Err(EngineError::Startup);
             }
         }

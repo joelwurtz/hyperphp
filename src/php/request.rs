@@ -187,6 +187,22 @@ impl ResponseWriter {
         }
     }
 
+    /// Output that belongs to no request (a worker script between two requests): logged.
+    pub fn log() -> Self {
+        Self {
+            respond: None,
+            stream: None,
+            head: None,
+            buf: BytesMut::new(),
+            head_only: false,
+            aborted: false,
+        }
+    }
+
+    fn is_open(&self) -> bool {
+        self.respond.is_some() || self.stream.is_some()
+    }
+
     pub fn has_head(&self) -> bool {
         self.head.is_some()
     }
@@ -199,6 +215,11 @@ impl ResponseWriter {
 
     pub fn write(&mut self, data: &[u8]) {
         if self.aborted || self.head_only {
+            return;
+        }
+
+        if !self.is_open() {
+            let _ = std::io::Write::write_all(&mut std::io::stderr(), data);
             return;
         }
 
@@ -241,8 +262,9 @@ impl ResponseWriter {
         }
     }
 
-    /// Ends the response: sends it whole if it did not start yet.
-    pub fn finish(mut self) {
+    /// Ends the response: sends it whole if it did not start yet. The output written afterwards is
+    /// logged.
+    pub fn finish(&mut self) {
         match self.respond.take() {
             Some(respond) => {
                 let head = self
@@ -254,7 +276,10 @@ impl ResponseWriter {
                     body: self.buf.split().freeze(),
                 });
             }
-            None => self.flush(),
+            None => {
+                self.flush();
+                self.stream = None;
+            }
         }
     }
 }
@@ -308,10 +333,15 @@ mod tests {
     fn small_response_is_sent_whole() {
         let (respond, receive) = oneshot::channel();
         let mut writer = ResponseWriter::new(respond, false);
+        assert!(writer.is_open());
         writer.set_head(ResponseHead::status(StatusCode::CREATED));
         writer.write(b"hello ");
         writer.write(b"world");
         writer.finish();
+        // A worker script writing between two requests.
+        assert!(!writer.is_open());
+        writer.write(b"logged");
+        assert!(writer.buf.is_empty());
 
         match receive.blocking_recv().unwrap() {
             ResponseStart::Full { head, body } => {

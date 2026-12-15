@@ -30,6 +30,8 @@ pub struct Context {
     pub server_vars: ServerVars,
     pub body: RequestBody,
     pub writer: ResponseWriter,
+    /// Frees the slot of the request, in `process` mode, once dropped.
+    pub permit: Option<crate::server::gate::Permit>,
 }
 
 pub fn build_module() -> ext_php_rs::error::Result<SapiModule> {
