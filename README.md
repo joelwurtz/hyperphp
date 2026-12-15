@@ -1,0 +1,94 @@
+# hyperphp
+
+A PHP application server: one binary that serves HTTP with [hyper](https://hyper.rs) and runs
+PHP through its own SAPI, built on [ext-php-rs](https://github.com/joelwurtz/ext-php-rs).
+
+```sh
+hyperphp public/ --listen 0.0.0.0:8080
+```
+
+## Modes
+
+PHP is not thread safe unless it is built with ZTS, so hyperphp has two modes:
+
+| Mode      | PHP     | How it runs                                                                    |
+| --------- | ------- | ------------------------------------------------------------------------------ |
+| `threads` | ZTS     | One process. A pool of PHP threads takes the requests from one shared queue.  |
+| `process` | NTS/ZTS | A master forks worker processes, like php-fpm, but each worker speaks HTTP.   |
+
+`--mode auto` (the default) picks `threads` with a ZTS PHP, `process` otherwise.
+
+### `threads`
+
+```
+accept thread ──round robin──> HTTP threads (one tokio current-thread runtime each)
+                                   │  static files are served here
+                                   ▼
+                       bounded queue of PHP requests
+                                   ▼
+                       PHP threads (--workers), one request at a time each
+```
+
+- The accept thread hands the connections to the HTTP threads in turn, as the redirection.io
+  agent does: a thread that accepts for itself gets more than its share of the long-lived
+  connections.
+- The HTTP threads hand the PHP requests to one shared queue. A request goes to the first free PHP
+  thread, whatever its connection.
+- The PHP threads are started once and keep their TSRM context: no thread or TSRM setup per request.
+
+### `process`
+
+- The master binds the sockets and starts PHP (MINIT and the opcache shared memory) once, then forks
+  `--workers` processes, as php-fpm does.
+- Each worker serves HTTP itself and runs PHP on its main thread, one request at a time. It only
+  accepts a connection while its PHP worker is free, so the other workers take the connections
+  meanwhile.
+- `--max-requests N` replaces a worker after N requests. The master replaces a worker that crashes.
+  `SIGHUP` replaces all of them, the new ones start before the old ones stop.
+
+Both modes stop gracefully on `SIGTERM`, `SIGINT` or `SIGQUIT`: the requests in flight finish.
+
+## Requests and responses
+
+- Each request is a full PHP request (`php_request_startup` … `php_request_shutdown`), as with
+  php-fpm: no state leaks from one request into the next.
+- Request bodies up to `--body-buffer-size` (1 MiB) are read before PHP starts, so a slow client
+  does not hold a PHP worker. Larger bodies are streamed to PHP.
+- A response below 64 KiB that does not call `flush()` goes out in one piece with a
+  `content-length`. Larger responses, and `flush()`, stream the output as PHP writes it.
+- `$_SERVER` follows php-fpm behind nginx: `SCRIPT_NAME`, `PATH_INFO`, `PHP_SELF`,
+  `DOCUMENT_ROOT`, `REMOTE_ADDR`, `HTTP_*` (without `HTTP_PROXY`, httpoxy), `PHP_AUTH_*`, …
+- Routing: `/a.php/b` runs `a.php` with `PATH_INFO=/b`. A directory runs its `--index`. Other
+  existing files are served as static files. Everything else goes to `--fallback` (`index.php`,
+  empty for a 404).
+- HTTP/1.1 and HTTP/2 with prior knowledge (h2c).
+
+## Options
+
+```
+hyperphp [ROOT] [--listen ADDR]... [--mode auto|threads|process] [--workers N]
+         [--io-threads N] [--max-requests N] [--queue-size N] [--queue-timeout 30s]
+         [--body-buffer-size BYTES] [--fallback index.php] [--index index.php]
+         [-c php.ini] [-d name=value]... [--shutdown-timeout 30s] [--debug]
+```
+
+`--listen` takes `host:port`, `:port` or `unix:/path`.
+
+## Build
+
+hyperphp links the `libphp` of `PHP_CONFIG` (or `php-config` on `PATH`). That PHP must be built
+with `--enable-embed`, and with `--enable-zts` for `threads` mode.
+
+```sh
+PHP_CONFIG=/opt/php-zts/bin/php-config \
+RUSTFLAGS="-L /opt/php-zts/lib -C link-arg=-Wl,-rpath,/opt/php-zts/lib" \
+cargo build --release
+```
+
+The `static-php` feature builds php-src and links it into the binary instead
+(`ext_php_rs_build::PhpBinaryBuild`, see `build.rs`). This path is not tested yet.
+
+## Tests
+
+`cargo test` runs the unit tests and `tests/server.rs`. The latter starts the binary on
+`tests/fixtures/root` in each mode that the PHP supports. Run it against a ZTS and an NTS PHP.

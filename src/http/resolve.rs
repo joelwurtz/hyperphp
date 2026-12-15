@@ -1,0 +1,199 @@
+//! Maps the path of a request to a PHP script or a static file of the document root.
+
+use std::path::PathBuf;
+
+use percent_encoding::percent_decode_str;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Target {
+    Php(Script),
+    Static(PathBuf),
+    NotFound,
+    Forbidden,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Script {
+    pub filename: PathBuf,
+    /// URL path of the script.
+    pub name: String,
+    /// What follows the script in the URL path, for `/index.php/a/b`: `/a/b`.
+    pub path_info: String,
+}
+
+pub struct Resolver {
+    root: PathBuf,
+    index: String,
+    fallback: Option<String>,
+}
+
+impl Resolver {
+    /// `root` must be canonical.
+    pub fn new(root: PathBuf, index: String, fallback: Option<String>) -> Self {
+        Self {
+            root,
+            index,
+            fallback: fallback
+                .filter(|f| !f.is_empty())
+                .map(|f| f.trim_start_matches('/').to_string()),
+        }
+    }
+
+    pub fn resolve(&self, path: &str) -> Target {
+        let Ok(decoded) = percent_decode_str(path).decode_utf8() else {
+            return Target::NotFound;
+        };
+
+        let mut segments = Vec::new();
+        for segment in decoded.split('/') {
+            match segment {
+                "" | "." => {}
+                ".." => return Target::Forbidden,
+                s if s.contains('\0') || s.contains('\\') => return Target::Forbidden,
+                s => segments.push(s),
+            }
+        }
+
+        let mut filename = self.root.clone();
+        let mut name = String::with_capacity(decoded.len());
+
+        for (index, segment) in segments.iter().enumerate() {
+            filename.push(segment);
+            name.push('/');
+            name.push_str(segment);
+
+            // `/index.php/a/b` runs `index.php` with `/a/b` as path info.
+            if segment.ends_with(".php") && filename.is_file() {
+                let path_info = if index + 1 < segments.len() {
+                    let mut path_info = String::new();
+                    for segment in &segments[index + 1..] {
+                        path_info.push('/');
+                        path_info.push_str(segment);
+                    }
+                    if decoded.ends_with('/') {
+                        path_info.push('/');
+                    }
+                    path_info
+                } else {
+                    String::new()
+                };
+
+                return Target::Php(Script {
+                    filename,
+                    name,
+                    path_info,
+                });
+            }
+        }
+
+        if filename.is_dir() {
+            let index = filename.join(&self.index);
+
+            if index.is_file() {
+                name.push('/');
+                name.push_str(&self.index);
+
+                return Target::Php(Script {
+                    filename: index,
+                    name,
+                    path_info: String::new(),
+                });
+            }
+        } else if filename.is_file() {
+            return Target::Static(filename);
+        }
+
+        match &self.fallback {
+            Some(fallback) => {
+                let filename = self.root.join(fallback);
+
+                if filename.is_file() {
+                    Target::Php(Script {
+                        filename,
+                        name: format!("/{fallback}"),
+                        path_info: String::new(),
+                    })
+                } else {
+                    Target::NotFound
+                }
+            }
+            None => Target::NotFound,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/root")
+            .canonicalize()
+            .unwrap()
+    }
+
+    fn resolver(fallback: Option<&str>) -> Resolver {
+        Resolver::new(root(), "index.php".into(), fallback.map(String::from))
+    }
+
+    fn php(file: &str, name: &str, path_info: &str) -> Target {
+        Target::Php(Script {
+            filename: root().join(file),
+            name: name.into(),
+            path_info: path_info.into(),
+        })
+    }
+
+    #[test]
+    fn scripts() {
+        let resolver = resolver(Some("index.php"));
+
+        assert_eq!(resolver.resolve("/"), php("index.php", "/index.php", ""));
+        assert_eq!(resolver.resolve("/info.php"), php("info.php", "/info.php", ""));
+        assert_eq!(resolver.resolve("/info.php/a/b"), php("info.php", "/info.php", "/a/b"));
+        assert_eq!(resolver.resolve("/info.php/a/"), php("info.php", "/info.php", "/a/"));
+        assert_eq!(resolver.resolve("/sub/"), php("sub/index.php", "/sub/index.php", ""));
+        assert_eq!(resolver.resolve("/sub"), php("sub/index.php", "/sub/index.php", ""));
+        assert_eq!(resolver.resolve("/%69nfo.php"), php("info.php", "/info.php", ""));
+    }
+
+    #[test]
+    fn static_files() {
+        let resolver = resolver(Some("index.php"));
+
+        assert_eq!(
+            resolver.resolve("/static.txt"),
+            Target::Static(root().join("static.txt"))
+        );
+        assert_eq!(
+            resolver.resolve("//static.txt"),
+            Target::Static(root().join("static.txt"))
+        );
+    }
+
+    #[test]
+    fn fallback() {
+        assert_eq!(
+            resolver(Some("index.php")).resolve("/no/such/page"),
+            php("index.php", "/index.php", "")
+        );
+        assert_eq!(
+            resolver(Some("/index.php")).resolve("/missing.php"),
+            php("index.php", "/index.php", "")
+        );
+        assert_eq!(resolver(None).resolve("/no/such/page"), Target::NotFound);
+        assert_eq!(resolver(Some("")).resolve("/no/such/page"), Target::NotFound);
+        assert_eq!(resolver(Some("missing.php")).resolve("/no/such/page"), Target::NotFound);
+    }
+
+    #[test]
+    fn escapes_are_forbidden() {
+        let resolver = resolver(Some("index.php"));
+
+        assert_eq!(resolver.resolve("/../etc/passwd"), Target::Forbidden);
+        assert_eq!(resolver.resolve("/sub/%2e%2e/%2e%2e/etc/passwd"), Target::Forbidden);
+        assert_eq!(resolver.resolve("/a%00.php"), Target::Forbidden);
+        assert_eq!(resolver.resolve("/sub%5c..%5cinfo.php"), Target::Forbidden);
+    }
+}

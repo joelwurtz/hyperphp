@@ -1,0 +1,123 @@
+use std::{path::PathBuf, time::Duration};
+
+use clap::{Parser, ValueEnum};
+
+use crate::listener::ListenAddr;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Mode {
+    /// `threads` with a thread safe (ZTS) PHP, `process` otherwise.
+    Auto,
+    /// One process, PHP runs on a pool of threads. Needs a ZTS PHP.
+    Threads,
+    /// A master process forks the workers, each runs one PHP request at a time, like php-fpm.
+    Process,
+}
+
+/// A PHP application server: serves HTTP and runs PHP in the same binary.
+#[derive(Debug, Clone, Parser)]
+#[command(name = "hyperphp", version)]
+pub struct Config {
+    /// Document root.
+    #[arg(default_value = ".")]
+    pub root: PathBuf,
+
+    /// Address to listen on: `host:port` or `unix:/path/to/socket`. Repeatable.
+    #[arg(short, long = "listen", default_value = "127.0.0.1:8080")]
+    pub listen: Vec<ListenAddr>,
+
+    #[arg(long, value_enum, default_value_t = Mode::Auto)]
+    pub mode: Mode,
+
+    /// PHP workers: threads in `threads` mode, processes in `process` mode. Defaults to twice the
+    /// number of CPUs.
+    #[arg(short, long)]
+    pub workers: Option<usize>,
+
+    /// Threads serving the HTTP connections, `threads` mode only. Defaults to the number of CPUs.
+    #[arg(long)]
+    pub io_threads: Option<usize>,
+
+    /// Requests a PHP worker serves before it is replaced, `process` mode only (0: never).
+    #[arg(long, default_value_t = 0)]
+    pub max_requests: u64,
+
+    /// Requests waiting for a PHP worker. Above, requests wait for a slot in the queue.
+    #[arg(long, default_value_t = 1024)]
+    pub queue_size: usize,
+
+    /// Time a request waits for a slot in the queue before a 503.
+    #[arg(long, value_parser = parse_duration, default_value = "30s")]
+    pub queue_timeout: Duration,
+
+    /// Request bodies up to this size are read before PHP starts, so that a slow client does not
+    /// hold a PHP worker. Larger bodies are streamed to PHP.
+    #[arg(long, default_value_t = 1024 * 1024)]
+    pub body_buffer_size: usize,
+
+    /// Script that serves the paths that match no file (front controller). Empty to answer 404.
+    #[arg(long, default_value = "index.php")]
+    pub fallback: String,
+
+    /// Index file of a directory.
+    #[arg(long, default_value = "index.php")]
+    pub index: String,
+
+    /// Path to a php.ini file.
+    #[arg(short = 'c', long = "php-ini")]
+    pub php_ini: Option<PathBuf>,
+
+    /// INI entry `name=value`. Repeatable.
+    #[arg(short = 'd', long = "define", value_name = "NAME=VALUE")]
+    pub defines: Vec<String>,
+
+    /// Time given to in flight requests on a graceful stop.
+    #[arg(long, value_parser = parse_duration, default_value = "30s")]
+    pub shutdown_timeout: Duration,
+
+    /// Log the debug messages.
+    #[arg(long)]
+    pub debug: bool,
+}
+
+impl Config {
+    pub fn workers(&self) -> usize {
+        self.workers.unwrap_or_else(|| cpus() * 2).max(1)
+    }
+
+    pub fn io_threads(&self) -> usize {
+        self.io_threads.unwrap_or_else(cpus).max(1)
+    }
+}
+
+pub fn cpus() -> usize {
+    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
+}
+
+fn parse_duration(value: &str) -> Result<Duration, String> {
+    let (number, unit) = value
+        .find(|c: char| !c.is_ascii_digit())
+        .map_or((value, "s"), |at| value.split_at(at));
+    let number: u64 = number.parse().map_err(|_| format!("invalid duration `{value}`"))?;
+
+    match unit {
+        "ms" => Ok(Duration::from_millis(number)),
+        "s" => Ok(Duration::from_secs(number)),
+        "m" => Ok(Duration::from_secs(number * 60)),
+        _ => Err(format!("invalid duration unit in `{value}`, use ms, s or m")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durations() {
+        assert_eq!(parse_duration("30"), Ok(Duration::from_secs(30)));
+        assert_eq!(parse_duration("250ms"), Ok(Duration::from_millis(250)));
+        assert_eq!(parse_duration("2m"), Ok(Duration::from_secs(120)));
+        assert!(parse_duration("2h").is_err());
+        assert!(parse_duration("s").is_err());
+    }
+}

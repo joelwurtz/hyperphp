@@ -1,0 +1,30 @@
+<?php
+
+header('Content-Type: application/json');
+echo json_encode([
+    'sapi' => PHP_SAPI,
+    'zts' => PHP_ZTS,
+    'pid' => getmypid(),
+    'method' => $_SERVER['REQUEST_METHOD'],
+    'uri' => $_SERVER['REQUEST_URI'],
+    'query' => $_SERVER['QUERY_STRING'],
+    'script_name' => $_SERVER['SCRIPT_NAME'],
+    'script_filename' => $_SERVER['SCRIPT_FILENAME'],
+    'php_self' => $_SERVER['PHP_SELF'],
+    'path_info' => $_SERVER['PATH_INFO'] ?? null,
+    'document_root' => $_SERVER['DOCUMENT_ROOT'],
+    'remote_addr' => $_SERVER['REMOTE_ADDR'] ?? null,
+    'server_port' => $_SERVER['SERVER_PORT'] ?? null,
+    'server_name' => $_SERVER['SERVER_NAME'] ?? null,
+    'protocol' => $_SERVER['SERVER_PROTOCOL'],
+    'http_x_custom' => $_SERVER['HTTP_X_CUSTOM'] ?? null,
+    'http_proxy' => $_SERVER['HTTP_PROXY'] ?? null,
+    'get' => $_GET,
+    'post' => $_POST,
+    'cookie' => $_COOKIE,
+    'input' => file_get_contents('php://input'),
+    'content_type' => $_SERVER['CONTENT_TYPE'] ?? null,
+    'auth_user' => $_SERVER['PHP_AUTH_USER'] ?? null,
+    'auth_pw' => $_SERVER['PHP_AUTH_PW'] ?? null,
+    'request_time' => $_SERVER['REQUEST_TIME_FLOAT'],
+]);
