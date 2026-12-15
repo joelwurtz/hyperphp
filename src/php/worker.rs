@@ -21,14 +21,15 @@ use std::{
 use ext_php_rs::{
     embed::PhpThreadGuard,
     ffi::{
-        _zend_file_handle__bindgen_ty_1, ZEND_RESULT_CODE_SUCCESS, ext_php_rs_executor_globals,
-        ext_php_rs_sapi_globals, php_execute_script, php_handle_auth_data, php_output_activate, php_output_deactivate,
-        php_output_end_all, php_request_shutdown, php_request_startup, sapi_activate, sapi_deactivate_destroy,
-        sapi_deactivate_module, sapi_send_headers, zend_activate_auto_globals, zend_destroy_file_handle,
-        zend_file_handle, zend_ini_long, zend_is_auto_global_str, zend_is_unwind_exit, zend_set_timeout,
-        zend_stream_init_filename, zend_unset_timeout,
+        _zend_file_handle__bindgen_ty_1, PHP_INI_USER, ZEND_INI_STAGE_RUNTIME, ZEND_RESULT_CODE_SUCCESS,
+        ext_php_rs_executor_globals, ext_php_rs_sapi_globals, php_execute_script, php_handle_auth_data,
+        php_output_activate, php_output_deactivate, php_output_end_all, php_request_shutdown, php_request_startup,
+        sapi_activate, sapi_deactivate_destroy, sapi_deactivate_module, sapi_send_headers, zend_activate_auto_globals,
+        zend_alter_ini_entry_chars, zend_destroy_file_handle, zend_file_handle, zend_ini_deactivate, zend_ini_entry,
+        zend_ini_long, zend_is_auto_global_str, zend_is_unwind_exit, zend_set_timeout, zend_stream_init_filename,
+        zend_unset_timeout,
     },
-    types::ZendCallable,
+    types::{ZendCallable, ZendStr},
     zend::{bailout, try_catch},
 };
 use http::StatusCode;
@@ -234,6 +235,9 @@ struct WorkerState {
     /// The request the SAPI is active for: the start of the script, then the last request served.
     current: Box<Context>,
     served: u64,
+    /// The INI entries the script changed before its first request, `(name, value)`: they stay,
+    /// while the changes of a request end with it.
+    boot_ini: Option<Vec<(Vec<u8>, Vec<u8>)>>,
     /// The queue closed: the server stops.
     closed: bool,
 }
@@ -258,6 +262,7 @@ fn run_worker(jobs: flume::Receiver<Job>, hooks: Arc<WorkerHooks>) {
             hooks: hooks.clone(),
             current: boot_context(script),
             served,
+            boot_ini: None,
             closed: false,
         });
 
@@ -332,6 +337,53 @@ fn boot_context(script: &WorkerScript) -> Box<Context> {
     })
 }
 
+/// Puts back the INI entries as the script left them before its first request, as
+/// `php_request_shutdown` puts them back as the php.ini sets them.
+///
+/// # Safety
+///
+/// A request must be active on this thread.
+unsafe fn restore_ini(boot_ini: &mut Option<Vec<(Vec<u8>, Vec<u8>)>>) {
+    // SAFETY: guaranteed by the caller. `modified_ini_directives` holds `zend_ini_entry` pointers.
+    unsafe {
+        if boot_ini.is_none() {
+            let modified = (*ext_php_rs_executor_globals()).modified_ini_directives;
+            *boot_ini = Some(
+                modified
+                    .as_ref()
+                    .map(|modified| {
+                        modified
+                            .values()
+                            .filter_map(|entry| {
+                                let entry = entry.value.ptr.cast::<zend_ini_entry>().as_ref()?;
+                                let name = entry.name.as_ref()?;
+                                let value = entry.value.as_ref()?;
+                                Some((name.as_bytes().to_vec(), value.as_bytes().to_vec()))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            );
+        }
+
+        zend_ini_deactivate();
+
+        for (name, value) in boot_ini.iter().flatten() {
+            let Ok(name) = std::str::from_utf8(name) else {
+                continue;
+            };
+            let mut name = ZendStr::new(name, false);
+            zend_alter_ini_entry_chars(
+                name.as_mut_ptr(),
+                value.as_ptr().cast(),
+                value.len(),
+                PHP_INI_USER as i32,
+                ZEND_INI_STAGE_RUNTIME as i32,
+            );
+        }
+    }
+}
+
 /// Sends the response of the request the SAPI is active for. The output written afterwards is
 /// logged.
 ///
@@ -388,6 +440,7 @@ pub fn handle_request(handler: &ZendCallable) -> bool {
         php_output_deactivate();
         sapi_deactivate_module();
         sapi_deactivate_destroy();
+        restore_ini(&mut state.boot_ini);
 
         state.current = context(job);
         install(&mut state.current);

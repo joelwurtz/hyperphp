@@ -546,6 +546,13 @@ fn worker_keeps_its_state_and_resets_the_request() {
             "{mode}: open buffers are sent"
         );
         assert_eq!(server.get("/large").bytes().unwrap().len(), 200_000);
+
+        // An INI change ends with its request, the changes of the worker boot stay.
+        assert_eq!(server.get("/ini").text().unwrap(), "3 64M");
+        let state = server.json("/state");
+        assert_eq!(state["precision"], "10", "{mode}");
+        assert_eq!(state["memory_limit"], "128M", "{mode}");
+
         assert!(server.log().contains("worker booted"));
         assert!(server.log().contains("between requests"));
     }
