@@ -141,6 +141,12 @@ cargo build --release
 The `static-php` feature builds php-src and links it into the binary instead
 (`ext_php_rs_build::PhpBinaryBuild`, see `build.rs`). This path is not tested yet.
 
+## Benchmarks
+
+`bench/` compares hyperphp with nginx + php-fpm and FrankenPHP, on small scripts and on a Symfony
+application, in classic and worker mode. See [bench/README.md](bench/README.md) for the results
+and how to run them.
+
 ## Tests
 
 `cargo test` runs the unit tests and `tests/server.rs`. The latter starts the binary on

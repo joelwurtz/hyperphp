@@ -1,0 +1,12 @@
+{% extends 'base.html.twig' %}
+
+{% block title %}Products{% endblock %}
+
+{% block body %}
+    <h1>{{ products|length }} products</h1>
+    <ul>
+    {% for product in products %}
+        <li><a href="{{ path('products') }}#{{ product.id }}">{{ product.name|upper }}</a> {{ product.price|number_format(2) }} &euro; {{ product.tags|join(', ') }}</li>
+    {% endfor %}
+    </ul>
+{% endblock %}
