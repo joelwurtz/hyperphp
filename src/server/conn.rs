@@ -11,7 +11,6 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use super::gate::Permit;
 use crate::http::{App, ConnInfo};
 
 /// Runs the tasks of a connection (h2 streams) on the thread of the connection.
@@ -52,7 +51,6 @@ pub fn builder(header_read_timeout: Duration) -> Builder {
 pub async fn serve<IO>(
     io: IO,
     info: ConnInfo,
-    permit: Option<Permit>,
     app: Arc<App>,
     builder: Rc<Builder>,
     shutdown: CancellationToken,
@@ -63,7 +61,6 @@ pub async fn serve<IO>(
     let info = Rc::new(info);
     let seen_request = Rc::new(Cell::new(false));
     let first_request = Rc::new(Notify::new());
-    let permit = Rc::new(Cell::new(permit));
 
     let service = {
         let seen_request = seen_request.clone();
@@ -76,8 +73,7 @@ pub async fn serve<IO>(
 
             let app = app.clone();
             let info = info.clone();
-            let permit = permit.take();
-            async move { Ok::<_, Infallible>(app.handle(request, &info, permit).await) }
+            async move { Ok::<_, Infallible>(app.handle(request, &info).await) }
         })
     };
 

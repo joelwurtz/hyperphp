@@ -1,13 +1,15 @@
 mod config;
 mod http;
 mod instance;
+mod ipc;
 mod listener;
 mod php;
 mod process;
 mod server;
 mod signals;
+mod zygote;
 
-use std::process::ExitCode;
+use std::{process::ExitCode, sync::Arc};
 
 use clap::Parser;
 use nix::sys::signal::Signal;
@@ -15,9 +17,13 @@ use tracing_subscriber::EnvFilter;
 
 use crate::{
     config::{Config, Mode},
-    instance::InstanceOptions,
+    instance::Backend,
     listener::Listener,
-    php::engine::Engine,
+    php::{
+        engine::Engine,
+        worker::{self, WorkerOptions},
+    },
+    process::Pool,
 };
 
 fn main() -> ExitCode {
@@ -52,6 +58,10 @@ fn main() -> ExitCode {
         }
     };
 
+    if let Some(fd) = zygote::fd_from_env() {
+        return zygote::run(&config, &root, fd);
+    }
+
     let mut listeners = Vec::with_capacity(config.listen.len());
     for addr in &config.listen {
         match Listener::bind(addr) {
@@ -69,14 +79,6 @@ fn main() -> ExitCode {
     let waited = signals::block(&blocked);
     signals::block(&signals::PHP_TIMERS);
 
-    let engine = match Engine::start(&config) {
-        Ok(engine) => engine,
-        Err(err) => {
-            tracing::error!("{err}");
-            return ExitCode::FAILURE;
-        }
-    };
-
     let addresses = config
         .listen
         .iter()
@@ -84,33 +86,51 @@ fn main() -> ExitCode {
         .collect::<Vec<_>>()
         .join(", ");
 
-    let code = match mode {
-        Mode::Threads => {
-            tracing::info!(
-                "listening on {addresses}, {} PHP threads, {} HTTP threads",
-                config.workers(),
-                config.io_threads()
-            );
-            instance::run(
-                &config,
-                &root,
-                &listeners,
-                &InstanceOptions {
-                    php_workers: config.workers(),
-                    io_threads: config.io_threads(),
-                    max_requests: 0,
-                    gate: false,
-                },
-                &waited,
-            )
-        }
-        _ => {
-            tracing::info!("listening on {addresses}, {} PHP worker processes", config.workers());
-            process::run(&config, &root, &listeners, &engine, &waited)
+    if mode == Mode::Threads {
+        let engine = match Engine::start(&config) {
+            Ok(engine) => engine,
+            Err(err) => {
+                tracing::error!("{err}");
+                return ExitCode::FAILURE;
+            }
+        };
+
+        let options = Arc::new(WorkerOptions {
+            script: instance::worker_script(&config, &root),
+        });
+        let workers = config.workers();
+        let backend = Backend {
+            start: Box::new(move |queue| worker::spawn(workers, &queue, &options)),
+            reload: Box::new(|| tracing::warn!("`SIGHUP` only reloads the worker processes of `process` mode")),
+        };
+
+        tracing::info!(
+            "listening on {addresses}, {} PHP threads, {} HTTP threads",
+            config.workers(),
+            config.io_threads()
+        );
+        let code = instance::run(&config, &root, &listeners, config.io_threads(), &waited, backend);
+        engine.shutdown();
+
+        return ExitCode::from(u8::try_from(code).unwrap_or(1));
+    }
+
+    let pool = match Pool::start(config.max_requests) {
+        Ok(pool) => pool,
+        Err(err) => {
+            tracing::error!("cannot start the zygote process: {err}");
+            return ExitCode::FAILURE;
         }
     };
 
-    engine.shutdown();
+    tracing::info!(
+        "listening on {addresses}, {} PHP worker processes, {} HTTP threads",
+        config.workers(),
+        config.io_threads()
+    );
+    let backend = pool.backend(config.workers());
+    let code = instance::run(&config, &root, &listeners, config.io_threads(), &waited, backend);
+    pool.stop(config.shutdown_timeout);
 
     ExitCode::from(u8::try_from(code).unwrap_or(1))
 }

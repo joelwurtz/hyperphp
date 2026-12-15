@@ -4,7 +4,6 @@
 //! whatever connection it came from.
 
 mod conn;
-pub mod gate;
 
 use std::{
     io,
@@ -23,7 +22,6 @@ use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use tokio::sync::mpsc;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-use self::gate::{Gate, Permit};
 use crate::{
     http::{App, ConnInfo},
     listener::{Listener, LocalInfo},
@@ -43,9 +41,6 @@ enum Stream {
 struct Accepted {
     stream: Stream,
     local: Arc<LocalInfo>,
-    /// Taken when the connection is accepted, so the process accepts no other connection before
-    /// the first request of this one ran.
-    permit: Option<Permit>,
 }
 
 /// A running server.
@@ -56,13 +51,11 @@ pub struct Server {
 impl Server {
     /// Starts serving `listeners` until `shutdown` is cancelled.
     ///
-    /// With a `gate`, connections are only accepted while a PHP worker is free.
     pub fn start(
         listeners: &[Listener],
         options: ServerOptions,
         app: Arc<App>,
         shutdown: CancellationToken,
-        gate: Option<Arc<Gate>>,
     ) -> io::Result<Self> {
         let mut threads = Vec::with_capacity(options.io_threads + 1);
         let mut workers = Vec::with_capacity(options.io_threads);
@@ -95,7 +88,7 @@ impl Server {
         threads.push(
             std::thread::Builder::new()
                 .name("accept".into())
-                .spawn(move || accept(&listeners, &workers, &shutdown, gate.as_ref()))?,
+                .spawn(move || accept(&listeners, &workers, &shutdown))?,
         );
 
         Ok(Self { threads })
@@ -115,7 +108,6 @@ fn accept(
     listeners: &[(Listener, Arc<LocalInfo>)],
     workers: &[mpsc::UnboundedSender<Accepted>],
     shutdown: &CancellationToken,
-    gate: Option<&Arc<Gate>>,
 ) {
     let next = AtomicUsize::new(0);
     let dispatch = |accepted| {
@@ -124,12 +116,6 @@ fn accept(
     };
 
     while !shutdown.is_cancelled() {
-        if let Some(gate) = gate
-            && (!gate.wait_free(Duration::from_millis(100)) || shutdown.is_cancelled())
-        {
-            continue;
-        }
-
         let mut fds = listeners
             .iter()
             .map(|(l, _)| match l {
@@ -161,7 +147,7 @@ fn accept(
                 continue;
             }
 
-            // Drains the backlog, unless the workers are busy: other processes take the rest.
+            // Drains the backlog: one wakeup may stand for many connections.
             loop {
                 let accepted = match listener {
                     Listener::Tcp(l) => l.accept().map(|(s, addr)| Stream::Tcp(s, addr)),
@@ -172,7 +158,6 @@ fn accept(
                     Ok(stream) => dispatch(Accepted {
                         stream,
                         local: local.clone(),
-                        permit: gate.map(Gate::enter),
                     }),
                     // Another process took it.
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
@@ -185,7 +170,7 @@ fn accept(
                     }
                 }
 
-                if shutdown.is_cancelled() || gate.is_some_and(|gate| !gate.wait_free(Duration::ZERO)) {
+                if shutdown.is_cancelled() {
                     break;
                 }
             }
@@ -203,7 +188,7 @@ async fn serve(
     let builder = Rc::new(conn::builder(options.header_read_timeout));
 
     // Ends once the accept thread stopped: a connection accepted right before is still served.
-    while let Some(Accepted { stream, local, permit }) = accepted.recv().await {
+    while let Some(Accepted { stream, local }) = accepted.recv().await {
         let (io, info) = match stream {
             Stream::Tcp(stream, peer) => {
                 let Ok(stream) = stream
@@ -245,7 +230,6 @@ async fn serve(
         let connection = conn_task(
             io,
             info,
-            permit,
             app.clone(),
             builder.clone(),
             shutdown.clone(),
@@ -266,14 +250,13 @@ enum Io {
 async fn conn_task(
     io: Io,
     info: ConnInfo,
-    permit: Option<Permit>,
     app: Arc<App>,
     builder: Rc<conn::Builder>,
     shutdown: CancellationToken,
     shutdown_timeout: Duration,
 ) {
     match io {
-        Io::Tcp(io) => conn::serve(io, info, permit, app, builder, shutdown, shutdown_timeout).await,
-        Io::Unix(io) => conn::serve(io, info, permit, app, builder, shutdown, shutdown_timeout).await,
+        Io::Tcp(io) => conn::serve(io, info, app, builder, shutdown, shutdown_timeout).await,
+        Io::Unix(io) => conn::serve(io, info, app, builder, shutdown, shutdown_timeout).await,
     }
 }

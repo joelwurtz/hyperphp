@@ -5,15 +5,15 @@
 //! `hyperphp_handle_request()`: the state it builds (a booted framework) stays from one request to
 //! the next.
 
+use parking_lot::Mutex;
+
+use crate::ipc::{self, Conn};
 use std::{
     cell::Cell,
     ffi::{CStr, CString},
     panic::AssertUnwindSafe,
     ptr,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
     thread::JoinHandle,
     time::{Duration, Instant},
 };
@@ -43,15 +43,10 @@ use super::{
 /// starting it again.
 const MIN_WORKER_LIFETIME: Duration = Duration::from_secs(1);
 
-/// Called by the workers.
-pub struct WorkerHooks {
-    /// Requests a worker serves before it stops (0: no limit).
-    pub max_requests: u64,
-    /// Called once by a worker that reached `max_requests`.
-    pub on_max_requests: Box<dyn Fn() + Send + Sync>,
-    pub served: AtomicU64,
+/// What the workers run.
+pub struct WorkerOptions {
     /// The worker script, in worker mode.
-    pub worker: Option<WorkerScript>,
+    pub script: Option<WorkerScript>,
 }
 
 pub struct WorkerScript {
@@ -62,71 +57,104 @@ pub struct WorkerScript {
     pub document_root: String,
 }
 
+/// Where a worker takes its requests.
+#[derive(Clone)]
+pub enum Jobs {
+    /// The queue of the HTTP threads of this process.
+    Local(flume::Receiver<Job>),
+    /// The master, from a worker process.
+    Remote(Arc<Mutex<Conn>>),
+}
+
+impl Jobs {
+    /// The next request, `None` once the server stops.
+    fn recv(&self) -> Option<Box<Context>> {
+        match self {
+            Self::Local(jobs) => {
+                let Job {
+                    info,
+                    server_vars,
+                    body,
+                    respond,
+                } = jobs.recv().ok()?;
+
+                Some(Box::new(Context {
+                    writer: ResponseWriter::new(respond, info.head_only),
+                    info,
+                    server_vars,
+                    body,
+                }))
+            }
+            Self::Remote(conn) => {
+                let (info, server_vars, buffered, more) = {
+                    let mut conn = conn.lock();
+                    let request = match conn.recv() {
+                        Ok((ipc::REQUEST, request)) => ipc::decode_request(&request),
+                        Ok((tag, _)) => Err(std::io::Error::other(format!("unexpected frame {tag}"))),
+                        Err(err) => Err(err),
+                    };
+                    let request = match request {
+                        Ok(request) => request,
+                        // The master is gone, or retires this worker.
+                        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return None,
+                        Err(err) => {
+                            tracing::error!("cannot read a request from the master: {err}");
+                            return None;
+                        }
+                    };
+                    conn.request_open = true;
+                    request
+                };
+
+                Some(Box::new(Context {
+                    writer: ResponseWriter::remote(conn.clone(), info.head_only),
+                    info,
+                    server_vars,
+                    body: RequestBody::Remote {
+                        buffered,
+                        conn: conn.clone(),
+                        more,
+                    },
+                }))
+            }
+        }
+    }
+}
+
 /// Starts `count` workers on new threads. Needs a thread safe PHP.
 pub fn spawn(
     count: usize,
-    jobs: flume::Receiver<Job>,
-    hooks: Arc<WorkerHooks>,
+    jobs: &flume::Receiver<Job>,
+    options: &Arc<WorkerOptions>,
 ) -> std::io::Result<Vec<JoinHandle<()>>> {
     (0..count)
         .map(|id| {
-            let jobs = jobs.clone();
-            let hooks = hooks.clone();
+            let jobs = Jobs::Local(jobs.clone());
+            let options = options.clone();
 
             std::thread::Builder::new().name(format!("php-{id}")).spawn(move || {
                 let _thread = PhpThreadGuard::new();
-                work(jobs, hooks);
+                work(&jobs, &options);
             })
         })
         .collect()
 }
 
-/// Runs the requests of the queue on this thread, until the queue closes.
+/// Runs the requests of `jobs` on this thread, until the server stops.
 ///
 /// The thread must have its PHP globals: the thread that started PHP, or a thread with a
 /// [`PhpThreadGuard`] with a thread safe PHP. Without ZTS, PHP only knows the stack of the thread
 /// that started it (`zend_call_stack_init`), so only that thread can run requests.
-pub fn work(jobs: flume::Receiver<Job>, hooks: Arc<WorkerHooks>) {
+pub fn work(jobs: &Jobs, options: &WorkerOptions) {
     crate::signals::unblock(&crate::signals::PHP_TIMERS);
 
-    if hooks.worker.is_some() {
-        return run_worker(jobs, hooks);
+    if let Some(script) = &options.script {
+        return run_worker(jobs, script);
     }
 
-    let mut served = 0;
-
-    // Serves until the queue closes: requests queued after `max_requests` still get an answer.
-    while let Ok(job) = jobs.recv() {
-        served += 1;
-        count_request(&hooks, served);
-        run_request(job);
+    while let Some(context) = jobs.recv() {
+        run_request(context);
     }
-}
-
-fn count_request(hooks: &WorkerHooks, served: u64) {
-    // Before the request frees its slot: the server must not take a new connection then.
-    if served == hooks.max_requests {
-        (hooks.on_max_requests)();
-    }
-    hooks.served.fetch_add(1, Ordering::Relaxed);
-}
-
-fn context(job: Job) -> Box<Context> {
-    let Job {
-        info,
-        server_vars,
-        body,
-        respond,
-        permit,
-    } = job;
-
-    Box::new(Context {
-        writer: ResponseWriter::new(respond, info.head_only),
-        info,
-        server_vars,
-        body,
-        permit,
-    })
 }
 
 /// Makes `context` the request of this thread, for the next SAPI activation.
@@ -180,8 +208,7 @@ fn uninstall() {
 }
 
 /// Runs one request on this thread, with a full request start up and shut down.
-pub fn run_request(job: Job) {
-    let mut context = context(job);
+fn run_request(mut context: Box<Context>) {
     // SAFETY: `context` lives until `uninstall`, after `php_request_shutdown`.
     unsafe { install(&mut context) };
 
@@ -230,10 +257,10 @@ fn execute_script(script: &CStr) {
 
 /// The state of the worker script running on this thread.
 struct WorkerState {
-    jobs: flume::Receiver<Job>,
-    hooks: Arc<WorkerHooks>,
+    jobs: Jobs,
     /// The request the SAPI is active for: the start of the script, then the last request served.
     current: Box<Context>,
+    /// Requests served since the script started.
     served: u64,
     /// The INI entries the script changed before its first request, `(name, value)`: they stay,
     /// while the changes of a request end with it.
@@ -248,20 +275,13 @@ thread_local! {
 }
 
 /// Runs the worker script, and starts it again when it ends, until the queue closes.
-fn run_worker(jobs: flume::Receiver<Job>, hooks: Arc<WorkerHooks>) {
-    let Some(script) = &hooks.worker else {
-        return;
-    };
-    let mut served = 0;
-
+fn run_worker(jobs: &Jobs, script: &WorkerScript) {
     loop {
         let started_at = Instant::now();
-        let served_at_start = served;
         let mut state = Box::new(WorkerState {
             jobs: jobs.clone(),
-            hooks: hooks.clone(),
             current: boot_context(script),
-            served,
+            served: 0,
             boot_ini: None,
             closed: false,
         });
@@ -289,14 +309,13 @@ fn run_worker(jobs: flume::Receiver<Job>, hooks: Arc<WorkerHooks>) {
             return;
         };
         state.current.writer.finish();
-        served = state.served;
 
         if state.closed {
             return;
         }
 
         tracing::warn!("the worker script stopped, starting it again");
-        if served == served_at_start && started_at.elapsed() < MIN_WORKER_LIFETIME {
+        if state.served == 0 && started_at.elapsed() < MIN_WORKER_LIFETIME {
             std::thread::sleep(MIN_WORKER_LIFETIME);
         }
     }
@@ -333,7 +352,6 @@ fn boot_context(script: &WorkerScript) -> Box<Context> {
         server_vars,
         body: RequestBody::Empty,
         writer: ResponseWriter::log(),
-        permit: None,
     })
 }
 
@@ -399,7 +417,6 @@ unsafe fn finish(context: &mut Context) {
         }
     }
     context.writer.finish();
-    context.permit = None;
 }
 
 /// `hyperphp_handle_request()`: waits for the next request, runs `handler` for it and sends the
@@ -421,14 +438,13 @@ pub fn handle_request(handler: &ZendCallable) -> bool {
         zend_unset_timeout();
     }
 
-    let Ok(job) = state.jobs.recv() else {
+    let Some(context) = state.jobs.recv() else {
         state.closed = true;
         WORKER.set(Some(state));
         return false;
     };
 
     state.served += 1;
-    count_request(&state.hooks, state.served);
 
     // Ends the previous request, then activates the SAPI for this one, as `php_request_shutdown`
     // and `php_request_startup` do for the output, the SAPI and the superglobals, without touching
@@ -442,7 +458,7 @@ pub fn handle_request(handler: &ZendCallable) -> bool {
         sapi_deactivate_destroy();
         restore_ini(&mut state.boot_ini);
 
-        state.current = context(job);
+        state.current = context;
         install(&mut state.current);
 
         php_output_activate();

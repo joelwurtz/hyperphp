@@ -1,18 +1,24 @@
 //! What crosses between the HTTP threads and a PHP worker: the request, given to PHP whole, and
 //! the response, given back as one message when it is small and as a stream otherwise.
+//!
+//! In `process` mode, the worker is in another process: the body and the response go through
+//! [`ipc`](crate::ipc) frames instead of channels.
 
-use std::ffi::CString;
+use std::{ffi::CString, sync::Arc};
 
 use bytes::{Bytes, BytesMut};
 use http::{HeaderName, HeaderValue, StatusCode};
+use parking_lot::Mutex;
 use tokio::sync::{mpsc, oneshot};
+
+use crate::ipc::{self, Conn};
 
 /// Output kept before the response starts: a response this small goes out in one piece, with a
 /// `content-length`.
 const STREAM_THRESHOLD: usize = 64 * 1024;
 
 /// Chunks of a streamed response waiting to be written to the client. Above, PHP waits.
-const STREAM_CHANNEL_SIZE: usize = 16;
+pub const STREAM_CHANNEL_SIZE: usize = 16;
 
 /// A request for a PHP worker.
 pub struct Job {
@@ -20,8 +26,6 @@ pub struct Job {
     pub server_vars: ServerVars,
     pub body: RequestBody,
     pub respond: oneshot::Sender<ResponseStart>,
-    /// Frees the slot of the request, in `process` mode, once dropped.
-    pub permit: Option<crate::server::gate::Permit>,
 }
 
 /// The fields of `SG(request_info)`. The strings live until the request ends: PHP keeps pointers
@@ -48,6 +52,7 @@ pub struct RequestInfo {
 #[derive(Default)]
 pub struct ServerVars {
     buf: Vec<u8>,
+    /// `(name, value, value length)` offsets in `buf`.
     entries: Vec<(u32, u32, u32)>,
 }
 
@@ -57,6 +62,15 @@ impl ServerVars {
             buf: Vec::with_capacity(entries * 32),
             entries: Vec::with_capacity(entries),
         }
+    }
+
+    /// `entries` must point into `buf`, each name followed by its NUL (checked by the caller).
+    pub fn from_raw(buf: Vec<u8>, entries: Vec<(u32, u32, u32)>) -> Self {
+        Self { buf, entries }
+    }
+
+    pub fn raw(&self) -> (&[u8], &[(u32, u32, u32)]) {
+        (&self.buf, &self.entries)
     }
 
     pub fn push(&mut self, name: &[u8], value: &[u8]) {
@@ -109,6 +123,12 @@ pub enum RequestBody {
         buffered: Bytes,
         rest: mpsc::Receiver<Bytes>,
     },
+    /// In a worker process: what came with the request, then the rest asked to the master.
+    Remote {
+        buffered: Bytes,
+        conn: Arc<Mutex<Conn>>,
+        more: bool,
+    },
 }
 
 impl RequestBody {
@@ -121,20 +141,39 @@ impl RequestBody {
         while read < out.len() {
             match self {
                 Self::Empty => break,
-                Self::Buffered(buffered) | Self::Streaming { buffered, .. } if !buffered.is_empty() => {
+                Self::Buffered(buffered) | Self::Streaming { buffered, .. } | Self::Remote { buffered, .. }
+                    if !buffered.is_empty() =>
+                {
                     let n = (out.len() - read).min(buffered.len());
                     out[read..read + n].copy_from_slice(&buffered.split_to(n));
                     read += n;
                 }
-                Self::Buffered(_) => *self = Self::Empty,
+                Self::Buffered(_) | Self::Remote { more: false, .. } => *self = Self::Empty,
                 Self::Streaming { buffered, rest } => match rest.blocking_recv() {
                     Some(chunk) => *buffered = chunk,
                     None => *self = Self::Empty,
+                },
+                Self::Remote { buffered, conn, more } => match next_remote_chunk(&mut conn.lock()) {
+                    Some(chunk) if !chunk.is_empty() => *buffered = chunk,
+                    _ => *more = false,
                 },
             }
         }
 
         read
+    }
+}
+
+fn next_remote_chunk(conn: &mut Conn) -> Option<Bytes> {
+    // The response ended: what PHP did not read is dropped.
+    if !conn.request_open {
+        return None;
+    }
+
+    conn.send(ipc::READ_BODY, &[]).ok()?;
+    match conn.recv().ok()? {
+        (ipc::BODY, chunk) => Some(Bytes::from(chunk)),
+        _ => None,
     }
 }
 
@@ -165,10 +204,26 @@ pub enum ResponseStart {
     },
 }
 
+/// Where the output of PHP goes.
+enum Sink {
+    /// To an HTTP thread of this process. `respond` until the response started, `stream` after.
+    Local {
+        respond: Option<oneshot::Sender<ResponseStart>>,
+        stream: Option<mpsc::Sender<Bytes>>,
+    },
+    /// To the master, from a worker process.
+    Remote {
+        conn: Arc<Mutex<Conn>>,
+        started: bool,
+        ended: bool,
+    },
+    /// To the log: output that belongs to no request.
+    Log,
+}
+
 /// Collects the output of PHP and hands it to the HTTP thread.
 pub struct ResponseWriter {
-    respond: Option<oneshot::Sender<ResponseStart>>,
-    stream: Option<mpsc::Sender<Bytes>>,
+    sink: Sink,
     head: Option<ResponseHead>,
     buf: BytesMut,
     head_only: bool,
@@ -176,10 +231,9 @@ pub struct ResponseWriter {
 }
 
 impl ResponseWriter {
-    pub fn new(respond: oneshot::Sender<ResponseStart>, head_only: bool) -> Self {
+    fn with_sink(sink: Sink, head_only: bool) -> Self {
         Self {
-            respond: Some(respond),
-            stream: None,
+            sink,
             head: None,
             buf: BytesMut::new(),
             head_only,
@@ -187,20 +241,46 @@ impl ResponseWriter {
         }
     }
 
+    pub fn new(respond: oneshot::Sender<ResponseStart>, head_only: bool) -> Self {
+        Self::with_sink(
+            Sink::Local {
+                respond: Some(respond),
+                stream: None,
+            },
+            head_only,
+        )
+    }
+
+    pub fn remote(conn: Arc<Mutex<Conn>>, head_only: bool) -> Self {
+        Self::with_sink(
+            Sink::Remote {
+                conn,
+                started: false,
+                ended: false,
+            },
+            head_only,
+        )
+    }
+
     /// Output that belongs to no request (a worker script between two requests): logged.
     pub fn log() -> Self {
-        Self {
-            respond: None,
-            stream: None,
-            head: None,
-            buf: BytesMut::new(),
-            head_only: false,
-            aborted: false,
-        }
+        Self::with_sink(Sink::Log, false)
     }
 
     fn is_open(&self) -> bool {
-        self.respond.is_some() || self.stream.is_some()
+        match &self.sink {
+            Sink::Local { respond, stream } => respond.is_some() || stream.is_some(),
+            Sink::Remote { ended, .. } => !ended,
+            Sink::Log => false,
+        }
+    }
+
+    fn is_started(&self) -> bool {
+        match &self.sink {
+            Sink::Local { respond, .. } => respond.is_none(),
+            Sink::Remote { started, .. } => *started,
+            Sink::Log => true,
+        }
     }
 
     pub fn has_head(&self) -> bool {
@@ -208,7 +288,7 @@ impl ResponseWriter {
     }
 
     pub fn set_head(&mut self, head: ResponseHead) {
-        if self.respond.is_some() {
+        if !self.is_started() {
             self.head = Some(head);
         }
     }
@@ -232,19 +312,29 @@ impl ResponseWriter {
 
     /// Sends the head, if not done yet, and the output written so far.
     pub fn flush(&mut self) {
-        if self.aborted {
+        if self.aborted || !self.is_open() {
             return;
         }
 
-        if let Some(respond) = self.respond.take() {
+        if !self.is_started() {
             let head = self.head.take().unwrap_or_else(|| ResponseHead::status(StatusCode::OK));
-            let (sender, rest) = mpsc::channel(STREAM_CHANNEL_SIZE);
             let first = self.buf.split().freeze();
 
-            match respond.send(ResponseStart::Stream { head, first, rest }) {
-                Ok(()) => self.stream = Some(sender),
-                Err(_) => self.aborted = true,
-            }
+            self.aborted = !match &mut self.sink {
+                Sink::Local { respond, stream } => {
+                    let (sender, rest) = mpsc::channel(STREAM_CHANNEL_SIZE);
+                    let sent = respond
+                        .take()
+                        .is_some_and(|r| r.send(ResponseStart::Stream { head, first, rest }).is_ok());
+                    *stream = Some(sender);
+                    sent
+                }
+                Sink::Remote { conn, started, .. } => {
+                    *started = true;
+                    send_head(&mut conn.lock(), ipc::START, &head, &first)
+                }
+                Sink::Log => true,
+            };
 
             return;
         }
@@ -253,35 +343,65 @@ impl ResponseWriter {
             return;
         }
 
-        if let Some(stream) = &self.stream {
-            let chunk = self.buf.split().freeze();
-
-            if stream.blocking_send(chunk).is_err() {
-                self.aborted = true;
-            }
-        }
+        let chunk = self.buf.split().freeze();
+        self.aborted = !match &self.sink {
+            Sink::Local { stream, .. } => stream.as_ref().is_some_and(|s| s.blocking_send(chunk).is_ok()),
+            Sink::Remote { conn, .. } => conn.lock().send(ipc::CHUNK, &[&chunk]).is_ok(),
+            Sink::Log => true,
+        };
     }
 
     /// Ends the response: sends it whole if it did not start yet. The output written afterwards is
     /// logged.
     pub fn finish(&mut self) {
-        match self.respond.take() {
-            Some(respond) => {
-                let head = self
-                    .head
-                    .take()
-                    .unwrap_or_else(|| ResponseHead::status(StatusCode::INTERNAL_SERVER_ERROR));
-                let _ = respond.send(ResponseStart::Full {
-                    head,
-                    body: self.buf.split().freeze(),
-                });
+        if !self.is_open() {
+            return;
+        }
+
+        if !self.is_started() {
+            let head = self
+                .head
+                .take()
+                .unwrap_or_else(|| ResponseHead::status(StatusCode::INTERNAL_SERVER_ERROR));
+            let body = self.buf.split().freeze();
+
+            match &mut self.sink {
+                Sink::Local { respond, .. } => {
+                    if let Some(respond) = respond.take() {
+                        let _ = respond.send(ResponseStart::Full { head, body });
+                    }
+                }
+                Sink::Remote { conn, ended, .. } => {
+                    let mut conn = conn.lock();
+                    send_head(&mut conn, ipc::FULL, &head, &body);
+                    conn.request_open = false;
+                    *ended = true;
+                }
+                Sink::Log => {}
             }
-            None => {
-                self.flush();
-                self.stream = None;
+
+            return;
+        }
+
+        self.flush();
+
+        match &mut self.sink {
+            Sink::Local { stream, .. } => *stream = None,
+            Sink::Remote { conn, ended, .. } => {
+                let mut conn = conn.lock();
+                let _ = conn.send(ipc::END, &[]);
+                conn.request_open = false;
+                *ended = true;
             }
+            Sink::Log => {}
         }
     }
+}
+
+fn send_head(conn: &mut Conn, tag: u8, head: &ResponseHead, body: &[u8]) -> bool {
+    let mut encoder = ipc::Encoder::default();
+    ipc::encode_head(head, &mut encoder);
+    conn.send(tag, &[&encoder.0, body]).is_ok()
 }
 
 #[cfg(test)]

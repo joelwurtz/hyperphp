@@ -14,7 +14,7 @@ PHP is not thread safe unless it is built with ZTS, so hyperphp has two modes:
 | Mode      | PHP     | How it runs                                                                    |
 | --------- | ------- | ------------------------------------------------------------------------------ |
 | `threads` | ZTS     | One process. A pool of PHP threads takes the requests from one shared queue.  |
-| `process` | NTS/ZTS | A master forks worker processes, like php-fpm, but each worker speaks HTTP.   |
+| `process` | NTS/ZTS | The same HTTP threads and queue, PHP runs in worker processes, like php-fpm.  |
 
 `--mode auto` (the default) picks `threads` with a ZTS PHP, `process` otherwise.
 
@@ -38,13 +38,24 @@ accept thread ──round robin──> HTTP threads (one tokio current-thread ru
 
 ### `process`
 
-- The master binds the sockets and starts PHP (MINIT and the opcache shared memory) once, then forks
-  `--workers` processes, as php-fpm does.
-- Each worker serves HTTP itself and runs PHP on its main thread, one request at a time. It only
-  accepts a connection while its PHP worker is free, so the other workers take the connections
-  meanwhile.
-- `--max-requests N` replaces a worker after N requests. The master replaces a worker that crashes.
-  `SIGHUP` replaces all of them, the new ones start before the old ones stop.
+```
+HTTP threads and queue, as in `threads` mode          (master, no PHP)
+                                   ▼
+                       one proxy thread per worker ──unix socket──> worker process
+                                                                        ▲ fork
+                                                     zygote: PHP started once (MINIT, opcache)
+```
+
+- The master serves HTTP with the threads and the queue of `threads` mode: a request goes to the
+  first free worker, whatever its connection. A slow script does not hold the clients of the
+  connections its worker took, as it would if each worker accepted its own connections.
+- The zygote starts PHP once and forks the workers, as the php-fpm master does: they share the
+  opcache memory. The master runs threads, so it starts the zygote by running its own binary
+  again.
+- A worker gets the request and its buffered body over its socket, asks for the rest of the body
+  as PHP reads it, and sends the response back as PHP writes it.
+- The master replaces a worker that exits, and a worker after `--max-requests N` requests.
+  `SIGHUP` starts a new zygote, which reads the php.ini again, and replaces every worker.
 
 Both modes stop gracefully on `SIGTERM`, `SIGINT` or `SIGQUIT`: the requests in flight finish.
 

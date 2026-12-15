@@ -51,6 +51,10 @@ $handler = static function () use (&$count, $boot): void {
             ini_set('memory_limit', '64M');
             echo ini_get('precision') . ' ' . ini_get('memory_limit');
             break;
+        case '/sleep.php':
+            usleep((int) ($_GET['us'] ?? 300_000));
+            echo getmypid();
+            break;
         case '/large':
             echo str_repeat('a', 200_000);
             break;

@@ -662,3 +662,43 @@ fn worker_processes_are_recycled() {
 
     assert!(pids.values().all(|&count| count <= 3), "{pids:?}");
 }
+
+/// Keep-alive clients, more than the workers, all sending slow requests: each one gets served.
+fn fairness(mode: &str, args: &[&str]) {
+    let server = Server::start(mode, args);
+    let deadline = Instant::now() + Duration::from_secs(2);
+
+    let threads = (0..16)
+        .map(|_| {
+            let url = server.url("/sleep.php?us=100000");
+            std::thread::spawn(move || {
+                // One client: one keep-alive connection.
+                let client = client();
+                let mut served = 0;
+                while Instant::now() < deadline {
+                    if client.get(&url).timeout(deadline - Instant::now()).send().is_ok() {
+                        served += 1;
+                    }
+                }
+                served
+            })
+        })
+        .collect::<Vec<_>>();
+
+    let served = threads.into_iter().map(|t| t.join().unwrap()).collect::<Vec<u32>>();
+
+    // 2 workers, 100 ms per request, 2 s: 40 requests for 16 clients.
+    assert!(
+        served.iter().all(|&s| s >= 1),
+        "{mode}: some clients were never served: {served:?}"
+    );
+    assert!(served.iter().sum::<u32>() >= 30, "{mode}: {served:?}");
+}
+
+#[test]
+fn slow_requests_are_shared_between_clients() {
+    for mode in modes() {
+        fairness(mode, &["--workers", "2"]);
+        fairness(mode, &["--workers", "2", "--worker", "../worker/worker.php"]);
+    }
+}

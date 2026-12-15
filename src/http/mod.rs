@@ -8,7 +8,6 @@ pub mod static_files;
 use std::{
     ffi::CString,
     net::SocketAddr,
-    sync::Arc,
     time::{Duration, SystemTime},
 };
 
@@ -23,10 +22,7 @@ use self::{
     body::ResponseBody,
     resolve::{Resolver, Script, Target},
 };
-use crate::{
-    php::request::{Job, RequestBody, RequestInfo, ResponseStart, ServerVars},
-    server::gate::{Gate, Permit},
-};
+use crate::php::request::{Job, RequestBody, RequestInfo, ResponseStart, ServerVars};
 
 /// Chunks of a streamed request body waiting for PHP.
 const REQUEST_STREAM_CHANNEL_SIZE: usize = 8;
@@ -45,7 +41,6 @@ pub struct App {
     pub jobs: flume::Sender<Job>,
     /// The worker script, filename and URL path, in worker mode.
     pub worker: Option<(std::path::PathBuf, String)>,
-    pub gate: Option<Arc<Gate>>,
     pub queue_timeout: Duration,
     pub body_buffer_size: usize,
 }
@@ -57,13 +52,7 @@ pub fn status(status: StatusCode) -> Response<ResponseBody> {
 }
 
 impl App {
-    /// `permit` is the slot of a request taken when its connection was accepted.
-    pub async fn handle(
-        &self,
-        request: Request<Incoming>,
-        conn: &ConnInfo,
-        permit: Option<Permit>,
-    ) -> Response<ResponseBody> {
+    pub async fn handle(&self, request: Request<Incoming>, conn: &ConnInfo) -> Response<ResponseBody> {
         let target = self.resolver.resolve(request.uri().path());
 
         if let Some((filename, name)) = &self.worker
@@ -74,24 +63,18 @@ impl App {
                 name: name.clone(),
                 path_info: String::new(),
             };
-            return self.php(request, conn, script, permit).await;
+            return self.php(request, conn, script).await;
         }
 
         match target {
-            Target::Php(script) => self.php(request, conn, script, permit).await,
+            Target::Php(script) => self.php(request, conn, script).await,
             Target::Static(path) => static_files::serve(&request, &path).await,
             Target::NotFound => status(StatusCode::NOT_FOUND),
             Target::Forbidden => status(StatusCode::FORBIDDEN),
         }
     }
 
-    async fn php(
-        &self,
-        request: Request<Incoming>,
-        conn: &ConnInfo,
-        script: Script,
-        permit: Option<Permit>,
-    ) -> Response<ResponseBody> {
+    async fn php(&self, request: Request<Incoming>, conn: &ConnInfo, script: Script) -> Response<ResponseBody> {
         let (parts, body) = request.into_parts();
 
         let Some(info) = request_info(&parts, &script) else {
@@ -113,7 +96,6 @@ impl App {
             server_vars,
             body,
             respond,
-            permit: permit.or_else(|| self.gate.as_ref().map(Gate::enter)),
         };
 
         match tokio::time::timeout(self.queue_timeout, self.jobs.send_async(job)).await {

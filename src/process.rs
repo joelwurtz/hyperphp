@@ -1,198 +1,258 @@
-//! `process` mode: the master starts PHP, then forks the workers, as php-fpm does. The workers
-//! inherit the listening sockets and the started engine (and the opcache shared memory), each
-//! serves HTTP itself and runs one PHP request at a time. The master replaces the workers that
-//! exit, and all of them on `SIGHUP`.
+//! `process` mode, master side. The master serves HTTP with the same threads and the same queue
+//! as `threads` mode: a request goes to the first free worker, whatever its connection. Each
+//! worker process has a proxy thread that takes the requests from the queue and relays them over
+//! the socket of the worker.
+//!
+//! The worker processes come from a [`Zygote`]. A proxy replaces its worker when it exits, after
+//! `--max-requests` requests, and after a `SIGHUP`, which also starts a new zygote, so that it
+//! reads the php.ini again.
 
 use std::{
-    collections::HashMap,
-    path::Path,
-    time::{Duration, Instant},
+    io,
+    os::{fd::AsFd, unix::net::UnixStream},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    thread::JoinHandle,
+    time::Duration,
 };
 
-use nix::{
-    sys::{
-        signal::{SigSet, Signal, kill},
-        wait::{WaitPidFlag, WaitStatus, waitpid},
-    },
-    unistd::{ForkResult, Pid, fork},
-};
+use bytes::Bytes;
+use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+use parking_lot::Mutex;
+use tokio::sync::mpsc;
 
 use crate::{
-    config::Config,
-    instance::{self, InstanceOptions},
-    listener::Listener,
-    php::engine::Engine,
-    signals,
+    instance::Backend,
+    ipc::{self, Conn},
+    php::request::{Job, RequestBody, ResponseStart, STREAM_CHANNEL_SIZE},
+    zygote::Zygote,
 };
 
-/// A worker exiting sooner after its start is crashing: wait before replacing it.
-const MIN_LIFETIME: Duration = Duration::from_secs(1);
-
-struct Child {
-    started: Instant,
-    /// Asked to stop: not replaced when it exits.
-    retiring: bool,
+pub struct Pool {
+    zygote: Mutex<Zygote>,
+    /// Bumped on `SIGHUP`: the workers of an older generation are replaced.
+    generation: AtomicU64,
+    max_requests: u64,
 }
 
-struct Master<'a> {
-    config: &'a Config,
-    root: &'a Path,
-    listeners: &'a [Listener],
-    engine: &'a Engine,
-    signals: &'a SigSet,
-    children: HashMap<Pid, Child>,
+impl Pool {
+    pub fn start(max_requests: u64) -> io::Result<Arc<Self>> {
+        Ok(Arc::new(Self {
+            zygote: Mutex::new(Zygote::start()?),
+            generation: AtomicU64::new(0),
+            max_requests,
+        }))
+    }
+
+    pub fn backend(self: &Arc<Self>, workers: usize) -> Backend {
+        let start = {
+            let pool = self.clone();
+            move |queue: flume::Receiver<Job>| {
+                (0..workers)
+                    .map(|id| {
+                        let pool = pool.clone();
+                        let queue = queue.clone();
+                        std::thread::Builder::new()
+                            .name(format!("proxy-{id}"))
+                            .spawn(move || pool.proxy(&queue))
+                    })
+                    .collect::<io::Result<Vec<JoinHandle<()>>>>()
+            }
+        };
+
+        let reload = {
+            let pool = self.clone();
+            move || {
+                tracing::info!("reloading the worker processes");
+                match Zygote::start() {
+                    Ok(zygote) => {
+                        // The old zygote stops once its workers are replaced.
+                        *pool.zygote.lock() = zygote;
+                        pool.generation.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Err(err) => tracing::error!("cannot start a new zygote: {err}"),
+                }
+            }
+        };
+
+        Backend {
+            start: Box::new(start),
+            reload: Box::new(reload),
+        }
+    }
+
+    /// Stops the zygote once the workers stopped.
+    pub fn stop(&self, timeout: Duration) {
+        self.zygote.lock().stop(timeout);
+    }
+
+    fn spawn_worker(&self) -> io::Result<Conn> {
+        self.zygote.lock().spawn_worker().and_then(Conn::new)
+    }
+
+    /// A new worker, retrying until the zygote gives one. `None` once the queue closed.
+    fn worker(&self, queue: &flume::Receiver<Job>) -> Option<(Conn, u64)> {
+        loop {
+            if queue.is_disconnected() {
+                return None;
+            }
+
+            let generation = self.generation.load(Ordering::SeqCst);
+            match self.spawn_worker() {
+                Ok(conn) => return Some((conn, generation)),
+                Err(err) => {
+                    tracing::error!("cannot start a worker process: {err}");
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+            }
+        }
+    }
+
+    /// Relays the requests of the queue to a worker process, replaced when needed, until the queue
+    /// closes. Dropping the socket of a worker ends it: it stops once it reads the end of it.
+    fn proxy(&self, queue: &flume::Receiver<Job>) {
+        let mut worker = None;
+        let mut served = 0;
+
+        loop {
+            if worker.is_none() {
+                worker = self.worker(queue);
+                served = 0;
+            }
+            let Some((conn, generation)) = &mut worker else {
+                return;
+            };
+            let job = queue.recv_timeout(Duration::from_secs(1));
+            // After the wait: a `SIGHUP` may have come meanwhile.
+            let outdated = *generation != self.generation.load(Ordering::SeqCst);
+
+            let job = match job {
+                Ok(job) => job,
+                Err(flume::RecvTimeoutError::Timeout) => {
+                    if outdated {
+                        worker = None;
+                    }
+                    continue;
+                }
+                Err(flume::RecvTimeoutError::Disconnected) => return,
+            };
+
+            // A worker that died between two requests, or of an older generation, is replaced
+            // before it gets the request.
+            if outdated || !is_alive(conn.stream()) {
+                if !outdated {
+                    tracing::warn!("a worker process exited, starting another one");
+                }
+                match self.worker(queue) {
+                    Some(new) => {
+                        worker = Some(new);
+                        served = 0;
+                    }
+                    None => return,
+                }
+            }
+            let Some((conn, _)) = &mut worker else {
+                return;
+            };
+
+            if let Err(err) = relay(conn, job) {
+                tracing::warn!("a worker process failed: {err}");
+                worker = None;
+                continue;
+            }
+
+            served += 1;
+            if served == self.max_requests {
+                worker = None;
+            }
+        }
+    }
 }
 
-pub fn run(config: &Config, root: &Path, listeners: &[Listener], engine: &Engine, signals: &SigSet) -> i32 {
-    let mut master = Master {
-        config,
-        root,
-        listeners,
-        engine,
-        signals,
-        children: HashMap::new(),
+/// A worker writes nothing between two requests: something to read is its end.
+fn is_alive(stream: &UnixStream) -> bool {
+    let mut fds = [PollFd::new(stream.as_fd(), PollFlags::POLLIN)];
+    matches!(poll(&mut fds, PollTimeout::ZERO), Ok(0))
+}
+
+/// Sends `job` to the worker, serves its body and relays its response.
+fn relay(conn: &mut Conn, job: Job) -> io::Result<()> {
+    let Job {
+        info,
+        server_vars,
+        body,
+        respond,
+    } = job;
+
+    let (buffered, mut rest) = match body {
+        RequestBody::Empty => (Bytes::new(), None),
+        RequestBody::Buffered(buffered) => (buffered, None),
+        RequestBody::Streaming { buffered, rest } => (buffered, Some(rest)),
+        RequestBody::Remote { .. } => unreachable!("a remote body is only read in a worker process"),
     };
 
-    for _ in 0..config.workers() {
-        if let Err(err) = master.spawn() {
-            tracing::error!("cannot start a worker process: {err}");
-            master.stop_all(Signal::SIGKILL);
-            return 1;
-        }
-    }
+    conn.send(
+        ipc::REQUEST,
+        &[&ipc::encode_request(&info, &server_vars, &buffered, rest.is_some())],
+    )?;
 
-    let mut stopping: Option<Instant> = None;
+    let mut respond = Some(respond);
+    let mut stream: Option<mpsc::Sender<Bytes>> = None;
 
     loop {
-        match signals::wait(signals, Duration::from_secs(1)) {
-            Some(Signal::SIGHUP) if stopping.is_none() => master.reload(),
-            Some(signal) if signals::STOP.contains(&signal) && stopping.is_none() => {
-                tracing::info!("stopping");
-                stopping = Some(Instant::now());
-                master.stop_all(Signal::SIGTERM);
-            }
-            _ => {}
-        }
+        let (tag, payload) = conn.recv()?;
 
-        master.reap(stopping.is_some());
-
-        if let Some(since) = stopping {
-            if master.children.is_empty() {
-                return 0;
+        match tag {
+            ipc::READ_BODY => {
+                let chunk = loop {
+                    match rest.as_mut().and_then(mpsc::Receiver::blocking_recv) {
+                        Some(chunk) if chunk.is_empty() => {}
+                        Some(chunk) => break chunk,
+                        None => {
+                            rest = None;
+                            break Bytes::new();
+                        }
+                    }
+                };
+                conn.send(ipc::BODY, &[&chunk])?;
             }
-
-            if since.elapsed() > config.shutdown_timeout + Duration::from_secs(1) {
-                tracing::warn!(
-                    "{} worker process(es) still running, killing them",
-                    master.children.len()
-                );
-                master.stop_all(Signal::SIGKILL);
-            }
-        }
-    }
-}
-
-impl Master<'_> {
-    fn spawn(&mut self) -> nix::Result<()> {
-        // SAFETY: the master runs no other thread, the child only uses what it inherited.
-        match unsafe { fork() }? {
-            ForkResult::Parent { child } => {
-                self.children.insert(
-                    child,
-                    Child {
-                        started: Instant::now(),
-                        retiring: false,
-                    },
-                );
-                Ok(())
-            }
-            ForkResult::Child => {
-                #[cfg(target_os = "linux")]
-                // SAFETY: plain syscall. The child stops with the master.
-                unsafe {
-                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+            ipc::FULL => {
+                let (head, body) = ipc::decode_head(&payload)?;
+                if let Some(respond) = respond.take() {
+                    let _ = respond.send(ResponseStart::Full {
+                        head,
+                        body: Bytes::copy_from_slice(body),
+                    });
                 }
-
-                let code = instance::run(
-                    self.config,
-                    self.root,
-                    self.listeners,
-                    &InstanceOptions {
-                        // On this thread, where PHP started.
-                        php_workers: 0,
-                        io_threads: 1,
-                        max_requests: self.config.max_requests,
-                        gate: true,
-                    },
-                    self.signals,
-                );
-
-                self.engine.shutdown_worker_process();
-
-                // SAFETY: ends the child without running the destructors of the master's state.
-                unsafe { libc::_exit(code) }
+                return Ok(());
             }
-        }
-    }
-
-    /// Replaces every worker: the new ones start before the old ones stop.
-    fn reload(&mut self) {
-        tracing::info!("reloading the worker processes");
-        let old = self
-            .children
-            .iter()
-            .filter(|(_, child)| !child.retiring)
-            .map(|(pid, _)| *pid)
-            .collect::<Vec<_>>();
-
-        for pid in old {
-            if let Err(err) = self.spawn() {
-                tracing::error!("cannot start a worker process: {err}");
-                return;
+            ipc::START => {
+                let (head, first) = ipc::decode_head(&payload)?;
+                let (sender, rest) = mpsc::channel(STREAM_CHANNEL_SIZE);
+                if let Some(respond) = respond.take()
+                    && respond
+                        .send(ResponseStart::Stream {
+                            head,
+                            first: Bytes::copy_from_slice(first),
+                            rest,
+                        })
+                        .is_ok()
+                {
+                    stream = Some(sender);
+                }
             }
-
-            if let Some(child) = self.children.get_mut(&pid) {
-                child.retiring = true;
+            ipc::CHUNK => {
+                // A client that went away: the rest of the response is dropped.
+                if let Some(sender) = &stream
+                    && sender.blocking_send(Bytes::from(payload)).is_err()
+                {
+                    stream = None;
+                }
             }
-            let _ = kill(pid, Signal::SIGTERM);
-        }
-    }
-
-    fn stop_all(&mut self, signal: Signal) {
-        for (pid, child) in &mut self.children {
-            child.retiring = true;
-            let _ = kill(*pid, signal);
-        }
-    }
-
-    fn reap(&mut self, stopping: bool) {
-        loop {
-            let (pid, status) = match waitpid(None, Some(WaitPidFlag::WNOHANG)) {
-                Ok(WaitStatus::Exited(pid, code)) => (pid, (code != 0).then(|| format!("exit code {code}"))),
-                Ok(WaitStatus::Signaled(pid, signal, _)) => (pid, Some(format!("signal {signal}"))),
-                Ok(WaitStatus::StillAlive) | Err(_) => return,
-                Ok(_) => continue,
-            };
-
-            let Some(child) = self.children.remove(&pid) else {
-                continue;
-            };
-
-            if let Some(status) = &status {
-                tracing::warn!("worker process {pid} exited with {status}");
-            }
-
-            if stopping || child.retiring {
-                continue;
-            }
-
-            if status.is_some() && child.started.elapsed() < MIN_LIFETIME {
-                std::thread::sleep(MIN_LIFETIME);
-            }
-
-            if let Err(err) = self.spawn() {
-                tracing::error!("cannot start a worker process: {err}");
-            }
+            ipc::END => return Ok(()),
+            tag => return Err(io::Error::other(format!("unexpected frame {tag}"))),
         }
     }
 }
