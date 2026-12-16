@@ -495,7 +495,7 @@ dependencies = [
 [[package]]
 name = "ext-php-rs"
 version = "0.17.3"
-source = "git+https://github.com/joelwurtz/ext-php-rs?branch=master#cbbd961dc05f04350de11ffca186a0878e30b1ee"
+source = "git+https://github.com/joelwurtz/ext-php-rs?branch=master#68210c7ef8d10f7e1806c1281feeda7ba64dd76a"
 dependencies = [
  "anyhow",
  "bindgen",
@@ -518,7 +518,7 @@ dependencies = [
 [[package]]
 name = "ext-php-rs-build"
 version = "0.2.2"
-source = "git+https://github.com/joelwurtz/ext-php-rs?branch=master#cbbd961dc05f04350de11ffca186a0878e30b1ee"
+source = "git+https://github.com/joelwurtz/ext-php-rs?branch=master#68210c7ef8d10f7e1806c1281feeda7ba64dd76a"
 dependencies = [
  "anyhow",
  "cc",
@@ -527,7 +527,7 @@ dependencies = [
 [[package]]
 name = "ext-php-rs-derive"
 version = "0.13.2"
-source = "git+https://github.com/joelwurtz/ext-php-rs?branch=master#cbbd961dc05f04350de11ffca186a0878e30b1ee"
+source = "git+https://github.com/joelwurtz/ext-php-rs?branch=master#68210c7ef8d10f7e1806c1281feeda7ba64dd76a"
 dependencies = [
  "convert_case",
  "darling",
@@ -540,7 +540,7 @@ dependencies = [
 [[package]]
 name = "ext-php-rs-introspection"
 version = "0.2.1"
-source = "git+https://github.com/joelwurtz/ext-php-rs?branch=master#cbbd961dc05f04350de11ffca186a0878e30b1ee"
+source = "git+https://github.com/joelwurtz/ext-php-rs?branch=master#68210c7ef8d10f7e1806c1281feeda7ba64dd76a"
 
 [[package]]
 name = "fastrand"

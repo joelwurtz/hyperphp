@@ -139,11 +139,11 @@ With the PHP of the system (`php-embed` on Arch, `libphp-embed` on Debian), a pl
 is enough. hyperphp then runs the same PHP as php-fpm: it loads the same php.ini, the `.ini` files
 of the same scan directory, and the same shared extensions.
 
-A PHP installed elsewhere needs its library path:
+A PHP installed elsewhere links as well, and needs an rpath to find its `libphp` at run time:
 
 ```sh
 PHP_CONFIG=/opt/php-zts/bin/php-config \
-RUSTFLAGS="-L /opt/php-zts/lib -C link-arg=-Wl,-rpath,/opt/php-zts/lib" \
+RUSTFLAGS="-C link-arg=-Wl,-rpath,/opt/php-zts/lib" \
 cargo build --release
 ```
 
