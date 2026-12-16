@@ -21,7 +21,7 @@ struct Server {
 impl Server {
     fn start(mode: &str, args: &[&str]) -> Self {
         Self::start_in(
-            &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/root"),
+            &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/root"),
             mode,
             args,
         )
@@ -510,7 +510,7 @@ fn graceful_stop_finishes_the_requests_in_flight() {
 
 #[test]
 fn php_ini() {
-    let ini = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/php.ini");
+    let ini = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/php.ini");
     let server = Server::start(
         "process",
         &["--workers", "1", "-c", ini.to_str().unwrap(), "-d", "memory_limit=96M"],

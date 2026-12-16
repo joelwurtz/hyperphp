@@ -1,11 +1,14 @@
 # hyperphp
 
 A PHP application server: one binary that serves HTTP with [hyper](https://hyper.rs) and runs
-PHP through its own SAPI, built on [ext-php-rs](https://github.com/joelwurtz/ext-php-rs).
+PHP through its own SAPI, built on [ext-php-rs](https://github.com/extphprs/ext-php-rs).
 
 ```sh
 hyperphp public/ --listen 0.0.0.0:8080
 ```
+
+Its parts are also a Rust library: put PHP behind an axum or hyper server, see
+[Use as a library](#use-as-a-library).
 
 ## Modes
 
@@ -16,13 +19,14 @@ PHP is not thread safe unless it is built with ZTS, so hyperphp has two modes:
 | `threads` | ZTS     | One process. A pool of PHP threads takes the requests from one shared queue.  |
 | `process` | NTS/ZTS | The same HTTP threads, PHP runs in worker processes that share a queue.       |
 
-`--mode auto` (the default) picks `threads` with a ZTS PHP, `process` otherwise.
+`threads` mode needs the `threads` feature, which needs a ZTS PHP: the build fails otherwise.
+`--mode auto` (the default) picks `threads` when the binary has it, `process` otherwise.
 
 ### `threads`
 
 ```
 accept thread ──round robin──> HTTP threads (one tokio current-thread runtime each)
-                                   │  static files are served here
+                                   │  static files are served here (tower-http)
                                    ▼
                        bounded queue of PHP requests
                                    ▼
@@ -40,21 +44,25 @@ accept thread ──round robin──> HTTP threads (one tokio current-thread ru
 
 ```
 HTTP threads, as in `threads` mode                           (master, no PHP)
+   │ channel
+   ▼
+IO threads of the pool (--io-threads)
    │ request in shared memory, entry in the ring, one byte in the pipe
    ▼
 queue: ring of requests in shared memory + pipe ──▶ a free worker reads a byte, takes the oldest
    ▲                                                 entry
-   └── socket pair (HTTP thread, worker) ◀── response, and the body as PHP reads it
-                                              ▲ fork
-                                 zygote: PHP started once (MINIT, opcache)
+   └── socket pair (IO thread, worker) ◀── response, and the body as PHP reads it
+                                            ▲ fork
+                               zygote: PHP started once (MINIT, opcache)
 ```
 
 - A free worker takes the next request itself, in the order they came, whatever their connection:
   no request waits behind a busy worker, and a slow script does not hold the other clients. The
   pipe counts the requests in the ring, and the kernel wakes one waiting worker per byte.
-- The request goes in shared memory, or over the socket when it is larger than 16 KiB. The worker
-  answers on its socket with the HTTP thread that has the request, and asks it for the rest of the
-  body as PHP reads it.
+- The HTTP threads hand the requests to the IO threads of the pool, in turn. The request goes in
+  shared memory, or over the socket when it is larger than 16 KiB. The worker answers on its
+  socket with the IO thread that has the request, and asks it for the rest of the body as PHP
+  reads it.
 - A table in shared memory has the state of each request (queued, taken by a worker, given up by
   its client), changed with atomic operations: a request that timed out in the queue, or whose
   client went away, is withdrawn and never runs. A worker sees a client that went away when PHP
@@ -113,8 +121,7 @@ while (hyperphp_handle_request($handler)) {
 - Routing: `/a.php/b` runs `a.php` with `PATH_INFO=/b`. A directory runs its `--index`. Other
   existing files are served as static files. Everything else goes to `--fallback` (`index.php`,
   empty for a 404).
-- Static files are read by the HTTP thread itself, 256 KiB at a time: they are most often in the
-  page cache, where a read is fast. A file on a slow disk holds its HTTP thread while it is read.
+- Static files are served by tower-http's `ServeDir`: `Last-Modified`, ranges, `HEAD`.
 - HTTP/1.1 and HTTP/2 with prior knowledge (h2c).
 
 ## Options
@@ -135,7 +142,8 @@ php.ini, `-n` loads none, and `-d` entries win over the php.ini.
 ## Build
 
 hyperphp links the `libphp` of `PHP_CONFIG` (or `php-config` on `PATH`). That PHP must be built
-with `--enable-embed`, and with `--enable-zts` for `threads` mode.
+with `--enable-embed`, and with `--enable-zts` for `threads` mode, which also needs
+`--features threads`.
 
 With the PHP of the system (`php-embed` on Arch, `libphp-embed` on Debian), a plain `cargo build`
 is enough. hyperphp then runs the same PHP as php-fpm: it loads the same php.ini, the `.ini` files
@@ -146,11 +154,48 @@ A PHP installed elsewhere links as well, and needs an rpath to find its `libphp`
 ```sh
 PHP_CONFIG=/opt/php-zts/bin/php-config \
 RUSTFLAGS="-C link-arg=-Wl,-rpath,/opt/php-zts/lib" \
-cargo build --release
+cargo build --release --features threads
 ```
 
 The `static-php` feature builds php-src and links it into the binary instead
-(`ext_php_rs_build::PhpBinaryBuild`, see `build.rs`). This path is not tested yet.
+(`ext_php_rs_build::PhpBinaryBuild`, see `crates/hyperphp-sapi/build.rs`). This path is not tested
+yet.
+
+## Use as a library
+
+| Crate | What it does |
+| --- | --- |
+| `hyperphp-sapi` | Starts PHP and runs its requests and worker scripts, without a web server. `threads` feature: PHP threads in this process. |
+| `hyperphp-process` | Worker processes forked from a zygote, sharing one queue, as php-fpm. Any PHP. |
+| `hyperphp-tower` | A tower layer: the requests its resolver finds a PHP script for go to PHP, the others to the next service. |
+| `hyperphp` | The server binary, built on `hyperphp-tower`. |
+
+```rust
+use hyperphp_tower::{FrontController, PhpLayer, Pool};
+use tower_layer::Layer;
+
+fn main() {
+    hyperphp_tower::run_zygote_if_needed(); // first: the workers come from this binary
+    hyperphp_tower::block_php_timers(); // before any thread starts
+
+    let pool = Pool::builder().workers(8).start_process().unwrap();
+    let php = PhpLayer::new(pool.clone(), FrontController::new("public", "index.php").with_static_files())
+        .layer(tower_http::services::ServeDir::new("public"));
+    // axum: Router::new().route(...).fallback_service(php)
+}
+```
+
+- One pool per process: PHP has one engine per process.
+- With worker processes, the binary calls `run_zygote_if_needed()` at the start of `main`: the
+  zygote is the binary started again. The pool fails to start otherwise.
+- The PHP timers (`max_execution_time`) are signals: `block_php_timers()` before any thread starts.
+- A `ResolveScript`, or a closure, chooses the script of a request and fills `$_SERVER`: the
+  client address comes from it, as axum's `ConnectInfo` gives it.
+- What goes wrong on the PHP side becomes a response: 503 when no worker is free within the queue
+  timeout, 500 when the worker dies, 400 when the request body cannot be read.
+
+`crates/hyperphp-tower/examples/axum.rs` serves a Rust route, static files and a PHP front
+controller: `cargo run -p hyperphp-tower --example axum`.
 
 ## Benchmarks
 
@@ -160,5 +205,7 @@ and how to run them.
 
 ## Tests
 
-`cargo test` runs the unit tests and `tests/server.rs`. The latter starts the binary on
-`tests/fixtures/root` in each mode that the PHP supports. Run it against a ZTS and an NTS PHP.
+`cargo test` runs the unit tests, `tests/server.rs` and the tests of the layer
+(`crates/hyperphp-tower/tests/layer.rs`). `tests/server.rs` starts the binary on
+`tests/fixtures/root` in each mode it has. Run it against an NTS PHP, and against a ZTS PHP with
+`--features threads`.

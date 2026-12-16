@@ -1,30 +1,31 @@
-[package]
-name = "hyperphp"
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
-description = "A PHP application server: a PHP SAPI that serves HTTP directly, with hyper"
 license = "MIT"
 publish = false
 
-[features]
-default = []
-# Build php-src and link it statically into the binary (ext-php-rs `PhpBinaryBuild`).
-static-php = ["dep:ext-php-rs-build"]
+[workspace.dependencies]
+hyperphp-sapi = { path = "crates/hyperphp-sapi" }
+hyperphp-process = { path = "crates/hyperphp-process" }
+hyperphp-tower = { path = "crates/hyperphp-tower", default-features = false }
 
-[dependencies]
-ext-php-rs = { git = "https://github.com/joelwurtz/ext-php-rs", branch = "master", features = ["embed"] }
+ext-php-rs = { git = "https://github.com/extphprs/ext-php-rs", branch = "main", features = ["embed"] }
+ext-php-rs-build = { git = "https://github.com/extphprs/ext-php-rs", branch = "main" }
 
 bytes = "1.11"
 clap = { version = "4.6", features = ["derive"] }
 flume = { version = "0.12", default-features = false, features = ["async"] }
+futures-core = "0.3"
 http = "1.4"
 http-body = "1.0"
 http-body-util = "0.1"
-httpdate = "1.0"
 hyper = { version = "1.13", features = ["http1", "http2", "server"] }
-hyper-util = { version = "0.1.22", features = ["tokio", "server", "server-auto", "http1", "http2"] }
+hyper-util = { version = "0.1.22", features = ["tokio", "server", "server-auto", "http1", "http2", "service"] }
 libc = "0.2"
-mime_guess = "2.0"
 nix = { version = "0.32", features = ["signal", "process", "poll", "fs", "socket", "uio"] }
 parking_lot = "0.12"
 percent-encoding = "2.3"
@@ -32,16 +33,12 @@ socket2 = { version = "0.6", features = ["all"] }
 thiserror = "2.0"
 tokio = { version = "1.54", features = ["rt", "net", "time", "sync", "macros", "io-util", "signal"] }
 tokio-util = { version = "0.7", features = ["rt", "io"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["fs"] }
+tower-layer = "0.3"
+tower-service = "0.3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-
-[build-dependencies]
-ext-php-rs-build = { git = "https://github.com/joelwurtz/ext-php-rs", branch = "master", optional = true }
-
-[dev-dependencies]
-md5 = "0.8"
-reqwest = { version = "0.13", default-features = false, features = ["blocking", "http2", "json", "form"] }
-serde_json = "1.0"
 
 [profile.release]
 opt-level = 3

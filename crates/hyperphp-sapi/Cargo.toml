@@ -1,0 +1,27 @@
+[package]
+name = "hyperphp-sapi"
+description = "A PHP SAPI to run PHP requests and worker scripts from Rust, without a web server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# PHP threads in this process: needs a thread safe (ZTS) PHP.
+threads = []
+# Build php-src and link it statically (ext-php-rs `PhpBinaryBuild`).
+static-php = ["dep:ext-php-rs-build"]
+
+[dependencies]
+ext-php-rs.workspace = true
+bytes.workspace = true
+flume.workspace = true
+http.workspace = true
+parking_lot.workspace = true
+nix.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[build-dependencies]
+ext-php-rs-build = { workspace = true, optional = true }

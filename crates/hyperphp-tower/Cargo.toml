@@ -1,0 +1,41 @@
+[package]
+name = "hyperphp-tower"
+description = "A tower layer that runs PHP: hand the requests of a hyper or axum server to PHP workers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["process"]
+# PHP in worker processes forked from a zygote, as php-fpm: any PHP.
+process = ["dep:hyperphp-process"]
+# PHP threads in this process: needs a thread safe (ZTS) PHP.
+threads = ["hyperphp-sapi/threads"]
+
+[dependencies]
+hyperphp-sapi.workspace = true
+hyperphp-process = { workspace = true, optional = true }
+bytes.workspace = true
+flume.workspace = true
+futures-core.workspace = true
+http.workspace = true
+http-body.workspace = true
+http-body-util.workspace = true
+percent-encoding.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tower-layer.workspace = true
+tower-service.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+axum = "0.8"
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+libc.workspace = true
+tower-http.workspace = true
+tracing-subscriber.workspace = true
+
+[[test]]
+name = "layer"
+harness = false

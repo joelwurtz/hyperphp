@@ -1,22 +1,21 @@
 # hyperphp: how to work in this repository
 
 hyperphp is a PHP application server: one binary that serves HTTP with hyper and runs PHP through
-its own SAPI, built on the ext-php-rs fork `joelwurtz/ext-php-rs` (branch `master`). Read
-`README.md` first: it describes the modes, the options and the architecture.
+its own SAPI, built on ext-php-rs (`extphprs/ext-php-rs`, branch `main`). Its crates are also a
+Rust library. Read `README.md` first: it describes the modes, the options, the architecture and
+the library.
 
 ## Map
 
+A workspace: `Cargo.toml` at the root only declares it.
+
 | Path | What it does |
 | --- | --- |
-| `src/main.rs` | Parses the options, resolves the mode, runs the zygote when `HYPERPHP_ZYGOTE_FD` is set, blocks the signals, starts a backend. |
-| `src/instance.rs` | Runs the HTTP server with a `Backend`, handles `SIGHUP` (reload) and the stop signals. |
-| `src/server/` | The accept thread, and the HTTP threads: a tokio current-thread runtime and a `LocalSet` each, hyper-util `auto` (HTTP/1.1, h2c). |
-| `src/http/` | Routing (`resolve.rs`: `PATH_INFO`, index, fallback), static files, `$_SERVER`, the request body, and `Dispatch` to the PHP workers. |
-| `src/php/` | The SAPI: `engine.rs` (startup, php.ini), `sapi.rs` (callbacks, through `SG(server_context)`), `request.rs` (`Job`, body, `ResponseWriter`, `Link`), `worker.rs` (the request loop and worker mode), `module.rs` (`hyperphp_handle_request()`). |
-| `src/process/` | `process` mode, the queue shared by the worker processes: the master side (`Pool`, one `IoThread` state per HTTP thread) and the worker side (`WorkerJobs`, `WorkerLink`). `shm.rs`: shared memory and the table of request states. |
-| `src/zygote.rs` | The process that starts PHP once and forks the workers. |
-| `src/ipc.rs` | The frames between a worker and an HTTP thread, and the encoding of requests and response heads. |
-| `tests/server.rs` | Integration tests: start the binary on `tests/fixtures/` and check what HTTP clients get. |
+| `crates/hyperphp-sapi` | The SAPI, without hyper, tower or tokio. `engine.rs` (startup, php.ini, one engine per process), `sapi.rs` (callbacks, through `SG(server_context)`), `request.rs` (`Job`, body, `ResponseWriter`, `Link`), `worker.rs` (`JobSource`, the request loop and worker mode), `module.rs` (`hyperphp_handle_request()`), `signals.rs` (PHP timers), `threads.rs` (`threads` feature: `ThreadPool`). |
+| `crates/hyperphp-process` | The worker processes. `pool.rs`: the master side (`ProcessPool`, its IO threads, one `IoThread` state each) and the worker side (`WorkerJobs`, `WorkerLink`). `shm.rs`: shared memory and the table of request states. `zygote.rs`: `run_zygote_if_needed`, the process that starts PHP once and forks the workers. `ipc.rs`: the frames between a worker and an IO thread, and the configuration the zygote gets. |
+| `crates/hyperphp-tower` | The library API: `Pool` (threads or processes, `threads` and `process` features), `PhpLayer`/`PhpService`, `ResolveScript`, `PhpScript`, `FrontController`. `request.rs`: `$_SERVER`, the request body, the response. `examples/axum.rs`, `tests/layer.rs` (custom `main`: the zygote needs `run_zygote_if_needed` first). |
+| `crates/hyperphp` | The binary. `main.rs` (options, mode, signals, pool, layer), `server/` (the accept thread, and the HTTP threads: a tokio current-thread runtime and a `LocalSet` each, hyper-util `auto`, HTTP/1.1 and h2c), `resolve.rs` (routing as nginx: `PATH_INFO`, index, fallback, worker script), `files.rs` (tower-http `ServeDir`, 403 outside of the root). |
+| `tests/server.rs` | Integration tests of the binary (a `[[test]]` of `crates/hyperphp`): start it on `tests/fixtures/` and check what HTTP clients get. |
 | `bench/` | Benchmarks against nginx + php-fpm and FrankenPHP, micro scripts and a Symfony app. |
 
 ## Invariants that bite
@@ -27,11 +26,16 @@ Breaking one of these does not always fail a test at once. Keep them in mind for
   Elsewhere PHP reports a false "Maximum call stack size" error. In `process` mode, PHP runs on
   the main thread of each worker process. Never move it to another thread.
 - **The master runs threads, so it cannot fork.** It starts the zygote by running its own binary
-  again, with `HYPERPHP_ZYGOTE_FD`. `main` checks for it before it binds the listeners. Only the
-  single-threaded zygote forks.
+  again, with `HYPERPHP_ZYGOTE_FD`, and sends it its configuration (`ipc::ZygoteConfig`).
+  `run_zygote_if_needed()` runs at the start of `main`, before any thread. Only the
+  single-threaded zygote forks, and each worker calls `php_child_init()` right after the fork.
 - **Signals.** `main` blocks the stop signals, `SIGHUP`, `SIGCHLD` and the PHP timers (`SIGPROF`,
-  `SIGALRM`) before it starts any thread. Threads and processes inherit the mask. Only a thread
-  that runs PHP unblocks the timers (`worker::work`), for `max_execution_time`.
+  `SIGALRM`, `block_php_timers()`) before it starts any thread. Threads and processes inherit the
+  mask. Only a thread that runs PHP unblocks the timers (`worker::work`), for
+  `max_execution_time`.
+- **No hyper, tower or tokio in `hyperphp-sapi`.** Its channels are flume's. What a worker in
+  another process needs from the server goes through the `Link` trait, implemented in
+  `hyperphp-process`.
 - **SAPI details PHP leaves to the SAPI**:
   - `sapi_activate` keeps the status code of the previous request: `install()` resets it to 200.
   - PHP takes a short `read_post` for the end of the body: `RequestBody::read` fills the buffer
@@ -41,14 +45,14 @@ Breaking one of these does not always fail a test at once. Keep them in mind for
   `hyperphp_handle_request()` calls by hand: the output layers, the SAPI, the INI entries the
   request changed (`restore_ini`), and the time limit. A new kind of request state needs the
   same reset, with a test in `worker_keeps_its_state_and_resets_the_request`.
-- **The queue of `process` mode** (`src/process/mod.rs`):
+- **The queue of `process` mode** (`crates/hyperphp-process/src/pool.rs`):
   - A slot of the table is `[generation: 32][worker: 24][flags: 8]`. A request goes
     `FREE → QUEUED`, then either `QUEUED → CLAIMED` (a worker, CAS) or `QUEUED → FREE`
     (withdrawn by the master, CAS), never both.
-  - Only the HTTP thread that owns a slot releases it, writes its request memory or reuses it.
+  - Only the IO thread that owns a slot releases it, writes its request memory or reuses it.
   - The pipe holds one byte per ring entry. `RING_SIZE` must stay at or below the smallest pipe
     buffer (16 KiB on macOS).
-  - A worker only writes to its socket with an HTTP thread, and the thread only answers. Keep it
+  - A worker only writes to its socket with an IO thread, and the thread only answers. Keep it
     that way, or a full socket buffer can block both sides.
 - **No path that skips the waiters.** Starvation came back twice:
   - flume's async `send` let new requests pass the ones that waited;
@@ -57,7 +61,7 @@ Breaking one of these does not always fail a test at once. Keep them in mind for
 
   `slow_requests_are_shared_between_clients` and
   `process_queue_with_large_requests_is_shared_between_clients` guard this: keep them passing.
-- **File descriptors.** The master holds one socket per (HTTP thread, worker) pair. `main` raises
+- **File descriptors.** The master holds one socket per (IO thread, worker) pair. `main` raises
   the soft `RLIMIT_NOFILE` to the hard limit.
 
 ## Building
@@ -65,13 +69,16 @@ Breaking one of these does not always fail a test at once. Keep them in mind for
 - The PHP of the system with its embed SAPI (`php-embed` on Arch): a plain `cargo build`. This
   gives an NTS PHP, so only `process` mode.
 - A ZTS PHP for `threads` mode: build php-src with `--enable-embed=shared --enable-zts`. Then
-  point the build at it. ext-php-rs finds its `libphp`, the rpath finds it at run time:
+  point the build at it, with the `threads` feature. ext-php-rs finds its `libphp`, the rpath
+  finds it at run time:
 
   ```sh
   PHP_CONFIG=/tmp/php-zts/bin/php-config \
   RUSTFLAGS="-C link-arg=-Wl,-rpath,/tmp/php-zts/lib" \
-  CARGO_TARGET_DIR=target/zts cargo build --release
+  CARGO_TARGET_DIR=target/zts cargo build --release --features threads
   ```
+
+  `threads` with an NTS PHP fails to build (an assertion in `hyperphp-sapi/src/lib.rs`).
 
   The benchmarks expect it in `target/zts/release/hyperphp`. A PHP under `/tmp` goes away on
   reboot.
@@ -79,20 +86,25 @@ Breaking one of these does not always fail a test at once. Keep them in mind for
   target directory, run `cargo clean -p ext-php-rs`.
 - Zend symbols that ext-php-rs does not bind go in `EXT_PHP_RS_ALLOWED_BINDINGS`
   (`.cargo/config.toml`). Don't add an `extern "C"` block. A fix that belongs in ext-php-rs goes
-  to the fork, then `cargo update -p ext-php-rs` here.
+  upstream, then `cargo update -p ext-php-rs` here.
+- A `zval` of ext-php-rs releases its value when it is dropped (`impl Drop for Zval`): never call
+  `zval_ptr_dtor` on a Rust `zval` as well.
 
 ## Tests
 
-- `cargo test --release` runs the unit tests and `tests/server.rs`. The integration tests run
-  each scenario in every mode the PHP supports (`modes()`: `threads` only with ZTS), with `-n`
-  unless the test passes `-c`. Run them against an NTS and a ZTS build before saying a change
-  works.
+- `cargo test --release` runs the unit tests, `tests/server.rs` and `crates/hyperphp-tower/tests/layer.rs`.
+  `tests/server.rs` runs each scenario in every mode the binary has (`modes()`: `threads` with a
+  ZTS PHP and `--features threads`), with `-n` unless the test passes `-c`. Run them against an
+  NTS build and a ZTS build with `--features threads` before saying a change works. A debug build
+  of PHP (`--enable-debug`) catches heap corruption the release build hides.
+- `tests/layer.rs` has its own `main` (`harness = false`): one pool for the whole test binary.
 - A test for a fix must fail without the fix. To check, run it on the code without the change:
   `git diff > f.patch && git apply -R f.patch`, test, then `git apply f.patch`.
 - Timing tests (fairness, parallelism, timeouts) need a margin. Run a new one several times. When
   a test writes an executable then runs it, other threads that fork meanwhile cause `ETXTBSY`:
   serialize them.
-- `cargo clippy --release --all-targets` gives no warning, and `cargo fmt` is applied
+- `cargo clippy --release --all-targets` gives no warning (and with `--features
+  hyperphp/threads,hyperphp-tower/threads,hyperphp-sapi/threads` on a ZTS PHP), and `cargo fmt` is applied
   (`max_width = 120`).
 - If `cargo` is a caching wrapper (`which cargo`), it can replay build scripts. Use the toolchain's
   own `cargo` for anything about build script reruns.

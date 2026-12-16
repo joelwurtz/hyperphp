@@ -49,11 +49,11 @@ PHP 8.6.0 with its embed SAPI, built twice: NTS (with php-fpm) and ZTS.
   --enable-simplexml --with-libxml --enable-posix --enable-pcntl
 make -j && make install
 
-# hyperphp linked to each
-for v in nts zts; do
-  PHP_CONFIG=/opt/php86-$v/bin/php-config CARGO_TARGET_DIR=target/php86-$v \
-  RUSTFLAGS="-C link-arg=-Wl,-rpath,/opt/php86-$v/lib" cargo build --release
-done
+# hyperphp linked to each: worker processes with the NTS PHP, PHP threads with the ZTS one
+PHP_CONFIG=/opt/php86-nts/bin/php-config CARGO_TARGET_DIR=target/php86-nts \
+RUSTFLAGS="-C link-arg=-Wl,-rpath,/opt/php86-nts/lib" cargo build --release
+PHP_CONFIG=/opt/php86-zts/bin/php-config CARGO_TARGET_DIR=target/php86-zts \
+RUSTFLAGS="-C link-arg=-Wl,-rpath,/opt/php86-zts/lib" cargo build --release --features threads
 
 # FrankenPHP (its static build has PHP 8.6.0), the static file of micro/, the Symfony application
 bench/setup.sh

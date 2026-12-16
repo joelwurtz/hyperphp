@@ -1,0 +1,233 @@
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+use http::StatusCode;
+use hyperphp_sapi::{
+    EngineConfig,
+    request::Job,
+    worker::{WorkerOptions, WorkerScript},
+};
+
+/// The PHP workers of the process: threads or worker processes. Cloning it gives another handle
+/// to the same workers.
+#[derive(Clone)]
+pub struct Pool(Arc<Backend>);
+
+enum Backend {
+    #[cfg(feature = "threads")]
+    Threads(hyperphp_sapi::threads::ThreadPool),
+    #[cfg(feature = "process")]
+    Process(Arc<hyperphp_process::ProcessPool>),
+}
+
+/// The way the workers run PHP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// PHP threads in this process (`threads` feature, thread safe PHP).
+    Threads,
+    /// Worker processes forked from a zygote (`process` feature).
+    Process,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum PoolError {
+    #[error(transparent)]
+    Engine(#[from] hyperphp_sapi::EngineError),
+    #[cfg(feature = "process")]
+    #[error(transparent)]
+    Process(#[from] hyperphp_process::ProcessPoolError),
+    #[error("the worker script path has a NUL byte")]
+    WorkerScript,
+}
+
+/// How the workers start, and what they run.
+#[derive(Debug, Clone)]
+pub struct PoolBuilder {
+    workers: usize,
+    engine: EngineConfig,
+    worker: Option<(PathBuf, PathBuf)>,
+    max_requests: u64,
+    io_threads: usize,
+    queue_size: usize,
+}
+
+impl Default for PoolBuilder {
+    fn default() -> Self {
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+        Self {
+            workers: cpus * 2,
+            engine: EngineConfig::default(),
+            worker: None,
+            max_requests: 0,
+            io_threads: cpus.div_ceil(4),
+            queue_size: 1024,
+        }
+    }
+}
+
+impl PoolBuilder {
+    /// PHP workers. Defaults to twice the number of CPUs.
+    pub fn workers(mut self, workers: usize) -> Self {
+        self.workers = workers.max(1);
+        self
+    }
+
+    /// A php.ini file, or the directory of one. By default PHP looks for it as the other SAPIs do.
+    pub fn php_ini(mut self, path: impl Into<PathBuf>) -> Self {
+        self.engine.php_ini = Some(path.into());
+        self
+    }
+
+    /// Loads no php.ini file.
+    pub fn no_php_ini(mut self) -> Self {
+        self.engine.no_php_ini = true;
+        self
+    }
+
+    /// An INI entry, which wins over the php.ini.
+    pub fn ini(mut self, name: &str, value: &str) -> Self {
+        self.engine.defines.push(format!("{name}={value}"));
+        self
+    }
+
+    /// An INI entry `name=value`.
+    pub fn define(mut self, define: impl Into<String>) -> Self {
+        self.engine.defines.push(define.into());
+        self
+    }
+
+    /// Worker mode: each worker starts `script` once, which serves the requests in a loop with
+    /// `hyperphp_handle_request()`. `script` is in `document_root`, relative to it or absolute.
+    pub fn worker_script(mut self, document_root: impl Into<PathBuf>, script: impl AsRef<Path>) -> Self {
+        self.worker = Some((document_root.into(), script.as_ref().to_path_buf()));
+        self
+    }
+
+    /// Requests a worker process serves before it is replaced (0, the default: never).
+    pub fn max_requests(mut self, max_requests: u64) -> Self {
+        self.max_requests = max_requests;
+        self
+    }
+
+    /// Threads relaying the requests to the worker processes. Defaults to a quarter of the CPUs.
+    pub fn io_threads(mut self, io_threads: usize) -> Self {
+        self.io_threads = io_threads.max(1);
+        self
+    }
+
+    /// Requests waiting for a PHP thread. Defaults to 1024.
+    pub fn queue_size(mut self, queue_size: usize) -> Self {
+        self.queue_size = queue_size.max(1);
+        self
+    }
+
+    fn options(&self) -> Result<WorkerOptions, PoolError> {
+        let script = match &self.worker {
+            Some((root, script)) => Some(WorkerScript::new(root, script).ok_or(PoolError::WorkerScript)?),
+            None => None,
+        };
+        Ok(WorkerOptions { script })
+    }
+
+    /// Starts PHP and its threads in this process. PHP must be thread safe (ZTS).
+    #[cfg(feature = "threads")]
+    pub fn start_threads(self) -> Result<Pool, PoolError> {
+        let options = self.options()?;
+        let pool = hyperphp_sapi::threads::ThreadPool::start(&self.engine, self.workers, self.queue_size, options)?;
+        Ok(Pool(Arc::new(Backend::Threads(pool))))
+    }
+
+    /// Starts the zygote and the worker processes. The binary must call
+    /// [`run_zygote_if_needed`](crate::run_zygote_if_needed) at the start of `main`.
+    #[cfg(feature = "process")]
+    pub fn start_process(self) -> Result<Pool, PoolError> {
+        let options = self.options()?;
+        let pool = hyperphp_process::ProcessPool::start(hyperphp_process::ProcessPoolConfig {
+            workers: self.workers,
+            io_threads: self.io_threads,
+            engine: self.engine,
+            options,
+            max_requests: self.max_requests,
+        })?;
+        Ok(Pool(Arc::new(Backend::Process(pool))))
+    }
+
+    /// Starts the workers in `mode`.
+    pub fn start(self, mode: Mode) -> Result<Pool, PoolError> {
+        match mode {
+            #[cfg(feature = "threads")]
+            Mode::Threads => self.start_threads(),
+            #[cfg(feature = "process")]
+            Mode::Process => self.start_process(),
+            #[allow(unreachable_patterns)]
+            _ => panic!("hyperphp-tower is built without the feature of the {mode:?} mode"),
+        }
+    }
+}
+
+impl Pool {
+    pub fn builder() -> PoolBuilder {
+        PoolBuilder::default()
+    }
+
+    pub fn mode(&self) -> Mode {
+        match &*self.0 {
+            #[cfg(feature = "threads")]
+            Backend::Threads(_) => Mode::Threads,
+            #[cfg(feature = "process")]
+            Backend::Process(_) => Mode::Process,
+        }
+    }
+
+    /// Replaces the worker processes once their requests are done: they load the PHP code again.
+    /// Does nothing for PHP threads.
+    pub fn reload(&self) {
+        match &*self.0 {
+            #[cfg(feature = "threads")]
+            Backend::Threads(_) => tracing::warn!("only the worker processes reload"),
+            #[cfg(feature = "process")]
+            Backend::Process(pool) => pool.reload(),
+        }
+    }
+
+    /// Takes no more requests, waits for the queued ones at most `timeout`, then stops the
+    /// workers and PHP. The server must have stopped sending requests.
+    pub fn shutdown(&self, timeout: Duration) {
+        match &*self.0 {
+            #[cfg(feature = "threads")]
+            Backend::Threads(pool) => pool.shutdown(),
+            #[cfg(feature = "process")]
+            Backend::Process(pool) => pool.stop(timeout),
+        }
+        let _ = timeout;
+    }
+
+    /// Hands `job` to a worker. A request that waits past its deadline gets a 503.
+    pub(crate) async fn submit(&self, job: Job) -> Result<(), StatusCode> {
+        match &*self.0 {
+            #[cfg(feature = "threads")]
+            Backend::Threads(pool) => {
+                let Some(jobs) = pool.sender() else {
+                    return Err(StatusCode::SERVICE_UNAVAILABLE);
+                };
+                let deadline = tokio::time::Instant::from_std(job.deadline);
+                match tokio::time::timeout_at(deadline, jobs.send_async(job)).await {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(_)) => Err(StatusCode::SERVICE_UNAVAILABLE),
+                    Err(_) => {
+                        tracing::warn!("no PHP worker free in time");
+                        Err(StatusCode::SERVICE_UNAVAILABLE)
+                    }
+                }
+            }
+            #[cfg(feature = "process")]
+            Backend::Process(pool) => {
+                pool.submit(job);
+                Ok(())
+            }
+        }
+    }
+}
