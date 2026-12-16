@@ -113,6 +113,8 @@ while (hyperphp_handle_request($handler)) {
 - Routing: `/a.php/b` runs `a.php` with `PATH_INFO=/b`. A directory runs its `--index`. Other
   existing files are served as static files. Everything else goes to `--fallback` (`index.php`,
   empty for a 404).
+- Static files are read by the HTTP thread itself, 256 KiB at a time: they are most often in the
+  page cache, where a read is fast. A file on a slow disk holds its HTTP thread while it is read.
 - HTTP/1.1 and HTTP/2 with prior knowledge (h2c).
 
 ## Options

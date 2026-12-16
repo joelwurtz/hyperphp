@@ -13,7 +13,7 @@ pub async fn serve<B>(request: &Request<B>, path: &Path) -> Response<ResponseBod
         return response;
     }
 
-    let file = match tokio::fs::File::open(path).await {
+    let file = match std::fs::File::open(path) {
         Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return super::status(StatusCode::NOT_FOUND),
         Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
@@ -25,7 +25,7 @@ pub async fn serve<B>(request: &Request<B>, path: &Path) -> Response<ResponseBod
         }
     };
 
-    let metadata = match file.metadata().await {
+    let metadata = match file.metadata() {
         Ok(metadata) => metadata,
         Err(err) => {
             tracing::error!("cannot read the metadata of {}: {err}", path.display());

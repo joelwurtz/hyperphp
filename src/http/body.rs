@@ -1,15 +1,17 @@
 use std::{
+    fs::File,
     io,
+    os::unix::fs::FileExt,
     pin::Pin,
     task::{Context, Poll},
 };
 
 use bytes::{Bytes, BytesMut};
 use http_body::{Body, Frame, SizeHint};
-use tokio::{fs::File, sync::mpsc};
-use tokio_util::io::poll_read_buf;
+use tokio::sync::mpsc;
 
-const FILE_CHUNK: usize = 64 * 1024;
+/// A static file is read in chunks of this size.
+const FILE_CHUNK: usize = 256 * 1024;
 
 pub enum ResponseBody {
     Full(Option<Bytes>),
@@ -18,10 +20,12 @@ pub enum ResponseBody {
         first: Option<Bytes>,
         rest: mpsc::Receiver<Bytes>,
     },
+    /// A static file, read in the HTTP thread: it is most often in the page cache, where a read is
+    /// shorter than a trip to a thread pool.
     File {
         file: File,
+        offset: u64,
         remaining: u64,
-        buf: BytesMut,
     },
 }
 
@@ -38,8 +42,8 @@ impl ResponseBody {
     pub fn file(file: File, len: u64) -> Self {
         Self::File {
             file,
+            offset: 0,
             remaining: len,
-            buf: BytesMut::new(),
         }
     }
 }
@@ -58,24 +62,24 @@ impl Body for ResponseBody {
 
                 rest.poll_recv(cx).map(|chunk| chunk.map(|c| Ok(Frame::data(c))))
             }
-            Self::File { file, remaining, buf } => {
+            Self::File {
+                file,
+                offset,
+                remaining,
+            } => {
                 if *remaining == 0 {
                     return Poll::Ready(None);
                 }
 
-                buf.reserve(FILE_CHUNK.min(*remaining as usize));
-
-                match poll_read_buf(Pin::new(file), cx, buf) {
-                    Poll::Pending => Poll::Pending,
-                    Poll::Ready(Err(err)) => Poll::Ready(Some(Err(err))),
-                    Poll::Ready(Ok(0)) => Poll::Ready(Some(Err(io::ErrorKind::UnexpectedEof.into()))),
-                    Poll::Ready(Ok(_)) => {
-                        let mut chunk = buf.split().freeze();
-                        if chunk.len() as u64 > *remaining {
-                            chunk.truncate(*remaining as usize);
-                        }
-                        *remaining -= chunk.len() as u64;
-                        Poll::Ready(Some(Ok(Frame::data(chunk))))
+                let mut buf = BytesMut::zeroed(FILE_CHUNK.min(*remaining as usize));
+                match file.read_at(&mut buf, *offset) {
+                    Err(err) => Poll::Ready(Some(Err(err))),
+                    Ok(0) => Poll::Ready(Some(Err(io::ErrorKind::UnexpectedEof.into()))),
+                    Ok(read) => {
+                        buf.truncate(read);
+                        *offset += read as u64;
+                        *remaining -= read as u64;
+                        Poll::Ready(Some(Ok(Frame::data(buf.freeze()))))
                     }
                 }
             }

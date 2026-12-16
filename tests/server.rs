@@ -20,11 +20,18 @@ struct Server {
 
 impl Server {
     fn start(mode: &str, args: &[&str]) -> Self {
+        Self::start_in(
+            &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/root"),
+            mode,
+            args,
+        )
+    }
+
+    fn start_in(root: &std::path::Path, mode: &str, args: &[&str]) -> Self {
         let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/root");
 
         let mut child = Command::new(env!("CARGO_BIN_EXE_hyperphp"))
-            .arg(&root)
+            .arg(root)
             .args(["--listen", &format!("127.0.0.1:{port}"), "--mode", mode])
             // Without the php.ini of the host, unless the test gives one.
             .args(if args.contains(&"-c") { &[][..] } else { &["-n"][..] })
@@ -365,6 +372,32 @@ fn max_execution_time() {
         assert!(start.elapsed() < Duration::from_secs(5));
         assert_eq!(server.json("/info.php")["method"], "GET", "{mode}");
     }
+}
+
+#[test]
+fn large_static_file_is_sent_whole() {
+    let root = std::env::temp_dir().join(format!("hyperphp-static-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    // Several read chunks, the last one partial.
+    let content: Vec<u8> = (0..700_001u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+        .collect();
+    std::fs::write(root.join("large.bin"), &content).unwrap();
+
+    let server = Server::start_in(&root, "process", &["--workers", "1"]);
+    let url = server.url("/large.bin");
+    for client in [client(), Client::builder().http2_prior_knowledge().build().unwrap()] {
+        let response = client.get(&url).send().unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["content-length"], content.len().to_string());
+        assert!(response.bytes().unwrap() == content);
+    }
+
+    let response = client().head(&url).send().unwrap();
+    assert_eq!(response.headers()["content-length"], content.len().to_string());
+
+    drop(server);
+    std::fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
