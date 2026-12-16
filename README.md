@@ -44,25 +44,22 @@ accept thread ──round robin──> HTTP threads (one tokio current-thread ru
 
 ```
 HTTP threads, as in `threads` mode                           (master, no PHP)
-   │ channel
-   ▼
-IO threads of the pool (--io-threads)
    │ request in shared memory, entry in the ring, one byte in the pipe
    ▼
 queue: ring of requests in shared memory + pipe ──▶ a free worker reads a byte, takes the oldest
    ▲                                                 entry
-   └── socket pair (IO thread, worker) ◀── response, and the body as PHP reads it
-                                            ▲ fork
-                               zygote: PHP started once (MINIT, opcache)
+   └── socket pair (HTTP thread, worker) ◀── response, and the body as PHP reads it
+                                              ▲ fork
+                                 zygote: PHP started once (MINIT, opcache)
 ```
 
 - A free worker takes the next request itself, in the order they came, whatever their connection:
   no request waits behind a busy worker, and a slow script does not hold the other clients. The
   pipe counts the requests in the ring, and the kernel wakes one waiting worker per byte.
-- The HTTP threads hand the requests to the IO threads of the pool, in turn. The request goes in
-  shared memory, or over the socket when it is larger than 16 KiB. The worker answers on its
-  socket with the IO thread that has the request, and asks it for the rest of the body as PHP
-  reads it.
+- The HTTP threads attach to the pool: each one queues its requests and relays their responses
+  itself. The request goes in shared memory, or over the socket when it is larger than 16 KiB.
+  The worker answers on its socket with the HTTP thread that has the request, and asks it for the
+  rest of the body as PHP reads it.
 - A table in shared memory has the state of each request (queued, taken by a worker, given up by
   its client), changed with atomic operations: a request that timed out in the queue, or whose
   client went away, is withdrawn and never runs. A worker sees a client that went away when PHP
@@ -189,6 +186,10 @@ fn main() {
 - With worker processes, the binary calls `run_zygote_if_needed()` at the start of `main`: the
   zygote is the binary started again. The pool fails to start otherwise.
 - The PHP timers (`max_execution_time`) are signals: `block_php_timers()` before any thread starts.
+- With worker processes, the pool relays the requests through its own IO threads. The threads of
+  a server that each run a tokio `LocalSet`, as the binary's HTTP threads, can attach to the pool
+  (`attached_threads`, `attach_current_thread()`) and queue their requests themselves: one hop
+  less, 13 to 20 % more requests per second on a small script.
 - A `ResolveScript`, or a closure, chooses the script of a request and fills `$_SERVER`: the
   client address comes from it, as axum's `ConnectInfo` gives it.
 - What goes wrong on the PHP side becomes a response: 503 when no worker is free within the queue

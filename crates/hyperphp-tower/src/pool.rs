@@ -51,6 +51,7 @@ pub struct PoolBuilder {
     worker: Option<(PathBuf, PathBuf)>,
     max_requests: u64,
     io_threads: usize,
+    attached_threads: usize,
     queue_size: usize,
 }
 
@@ -63,6 +64,7 @@ impl Default for PoolBuilder {
             worker: None,
             max_requests: 0,
             io_threads: cpus.div_ceil(4),
+            attached_threads: 0,
             queue_size: 1024,
         }
     }
@@ -113,8 +115,16 @@ impl PoolBuilder {
     }
 
     /// Threads relaying the requests to the worker processes. Defaults to a quarter of the CPUs.
+    /// 0 with attached threads: they relay every request.
     pub fn io_threads(mut self, io_threads: usize) -> Self {
-        self.io_threads = io_threads.max(1);
+        self.io_threads = io_threads;
+        self
+    }
+
+    /// Threads of the program that call [`Pool::attach_current_thread`], as the threads of a server
+    /// that each run a tokio `LocalSet`: their requests skip the hop to an IO thread of the pool.
+    pub fn attached_threads(mut self, attached_threads: usize) -> Self {
+        self.attached_threads = attached_threads;
         self
     }
 
@@ -148,6 +158,7 @@ impl PoolBuilder {
         let pool = hyperphp_process::ProcessPool::start(hyperphp_process::ProcessPoolConfig {
             workers: self.workers,
             io_threads: self.io_threads,
+            attached_threads: self.attached_threads,
             engine: self.engine,
             options,
             max_requests: self.max_requests,
@@ -179,6 +190,19 @@ impl Pool {
             Backend::Threads(_) => Mode::Threads,
             #[cfg(feature = "process")]
             Backend::Process(_) => Mode::Process,
+        }
+    }
+
+    /// Worker processes: this thread queues its requests and relays their responses itself,
+    /// without a hop to an IO thread of the pool. Call it once per thread, from a task of a tokio
+    /// `LocalSet` that runs as long as the thread serves requests. `false` once every place of
+    /// [`attached_threads`](PoolBuilder::attached_threads) is taken. Does nothing for PHP threads.
+    pub fn attach_current_thread(&self) -> bool {
+        match &*self.0 {
+            #[cfg(feature = "threads")]
+            Backend::Threads(_) => true,
+            #[cfg(feature = "process")]
+            Backend::Process(pool) => pool.attach_current_thread(),
         }
     }
 

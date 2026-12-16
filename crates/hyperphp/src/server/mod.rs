@@ -37,6 +37,8 @@ pub struct ConnInfo {
 
 pub struct ServerOptions {
     pub io_threads: usize,
+    /// Called on each HTTP thread, in its `LocalSet`, before it serves.
+    pub on_thread_start: Arc<dyn Fn() + Send + Sync>,
     pub header_read_timeout: Duration,
     pub shutdown_timeout: Duration,
 }
@@ -83,7 +85,10 @@ impl Server {
                     .expect("cannot create the runtime of an HTTP thread");
                 let local = tokio::task::LocalSet::new();
 
-                local.block_on(&runtime, serve(receiver, app, &options, shutdown));
+                local.block_on(&runtime, async {
+                    (options.on_thread_start)();
+                    serve(receiver, app, &options, shutdown).await;
+                });
             })?);
         }
 

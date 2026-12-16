@@ -249,8 +249,11 @@ type NewSockets = mpsc::UnboundedReceiver<(u32, OwnedFd)>;
 pub struct ProcessPoolConfig {
     /// Worker processes.
     pub workers: usize,
-    /// Threads that relay the requests and the responses of the workers.
+    /// Threads of the pool that relay the requests and the responses of the workers.
     pub io_threads: usize,
+    /// Threads of the program that call [`ProcessPool::attach_current_thread`]: they queue their
+    /// requests and relay the responses themselves, without a hop to an IO thread.
+    pub attached_threads: usize,
     /// How PHP starts, in the zygote.
     pub engine: EngineConfig,
     /// What the workers run.
@@ -271,13 +274,18 @@ pub enum ProcessPoolError {
 
 /// Worker processes forked from a zygote, which take the requests from one shared queue.
 pub struct ProcessPool {
-    io_threads: usize,
+    /// IO threads of the pool, then the attached threads: each has its slots, and a socket with
+    /// each worker.
+    lanes: usize,
+    /// The requests and the new sockets of the attached threads, until they attach.
+    attachable: Mutex<Vec<(usize, mpsc::UnboundedReceiver<Job>, NewSockets)>>,
     slots: Slots,
     /// The requests, `SLOT_SIZE` bytes per slot.
     requests: Shm,
     queue: RwLock<Arc<Queue>>,
-    /// The requests for each IO thread, `None` once the pool stops.
-    jobs: RwLock<Option<Vec<mpsc::UnboundedSender<Job>>>>,
+    /// The requests for the IO threads, then for the attached threads once they attached. `None`
+    /// once the pool stops.
+    jobs: RwLock<Option<Jobs>>,
     next_thread: AtomicUsize,
     /// The sockets of the new workers, one channel per IO thread.
     sockets: Vec<mpsc::UnboundedSender<(u32, OwnedFd)>>,
@@ -291,6 +299,19 @@ pub struct ProcessPool {
     threads: Mutex<Vec<(JoinHandle<()>, tokio::sync::oneshot::Sender<()>)>>,
 }
 
+/// The ways to the threads that queue the requests.
+struct Jobs {
+    io_threads: Vec<mpsc::UnboundedSender<Job>>,
+    attached: Vec<mpsc::UnboundedSender<Job>>,
+    /// The ones of the attached threads, until they attach.
+    unattached: Vec<Option<mpsc::UnboundedSender<Job>>>,
+}
+
+thread_local! {
+    /// The pool this thread attached to (its address), and its state.
+    static ATTACHED: RefCell<Option<(usize, Rc<IoThread>)>> = const { RefCell::new(None) };
+}
+
 impl ProcessPool {
     /// Starts the zygote, the worker processes and the IO threads. The binary must call
     /// [`run_zygote_if_needed`](crate::run_zygote_if_needed) at the start of `main`.
@@ -299,20 +320,39 @@ impl ProcessPool {
             return Err(ProcessPoolError::NoZygoteHook);
         }
 
-        let io_threads = config.io_threads.max(1);
-        let slots = io_threads * SLOTS_PER_THREAD;
-        let (sockets, receivers): (Vec<_>, Vec<_>) = (0..io_threads).map(|_| mpsc::unbounded_channel()).unzip();
-        let (jobs, job_receivers): (Vec<_>, Vec<_>) = (0..io_threads).map(|_| mpsc::unbounded_channel()).unzip();
+        let io_threads = if config.attached_threads == 0 {
+            config.io_threads.max(1)
+        } else {
+            config.io_threads
+        };
+        let lanes = io_threads + config.attached_threads;
+        let slots = lanes * SLOTS_PER_THREAD;
+        let (sockets, mut receivers): (Vec<_>, Vec<_>) = (0..lanes).map(|_| mpsc::unbounded_channel()).unzip();
+        let (mut jobs, mut job_receivers): (Vec<_>, Vec<_>) = (0..lanes).map(|_| mpsc::unbounded_channel()).unzip();
+        let attachable = job_receivers
+            .split_off(io_threads)
+            .into_iter()
+            .zip(receivers.split_off(io_threads))
+            .enumerate()
+            .map(|(i, (jobs, sockets))| (io_threads + i, jobs, sockets))
+            .rev()
+            .collect();
+        let unattached = jobs.split_off(io_threads).into_iter().map(Some).collect();
         let (wake_read, wake) = pipe()?;
         set_nonblocking(&wake_read)?;
         set_nonblocking(&wake)?;
 
         let pool = Arc::new(Self {
-            io_threads,
+            lanes,
+            attachable: Mutex::new(attachable),
             slots: Slots::create(slots)?,
             requests: Shm::create(slots * SLOT_SIZE)?,
             queue: RwLock::new(Arc::new(Queue::new(0)?)),
-            jobs: RwLock::new(Some(jobs)),
+            jobs: RwLock::new(Some(Jobs {
+                io_threads: jobs,
+                attached: Vec::new(),
+                unattached,
+            })),
             next_thread: AtomicUsize::new(0),
             sockets,
             next_worker: AtomicU32::new(0),
@@ -352,15 +392,67 @@ impl ProcessPool {
         Ok(pool)
     }
 
+    /// Makes this thread queue its requests and relay their responses itself, from its tokio
+    /// `LocalSet`: a request skips the hop to an IO thread. Call it once per thread, from a task of
+    /// a `LocalSet` that runs as long as the thread serves requests. `false` when every place for
+    /// an attached thread (`attached_threads`) is taken.
+    pub fn attach_current_thread(self: &Arc<Self>) -> bool {
+        let id = Arc::as_ptr(self) as usize;
+        if ATTACHED.with(|a| a.borrow().as_ref().is_some_and(|(pool, _)| *pool == id)) {
+            return true;
+        }
+        let Some((index, jobs, sockets)) = self.attachable.lock().pop() else {
+            return false;
+        };
+
+        let thread = IoThread::start(self.clone(), index, jobs, sockets);
+        ATTACHED.with(|a| *a.borrow_mut() = Some((id, thread)));
+
+        if let Some(all) = self.jobs.write().as_mut()
+            && let Some(sender) = all
+                .unattached
+                .get_mut(index - all.io_threads.len())
+                .and_then(Option::take)
+        {
+            all.attached.push(sender);
+        }
+        true
+    }
+
     /// Queues `job`, from any thread. The response comes through `job.respond`.
     pub fn submit(&self, job: Job) {
+        let id = std::ptr::from_ref(self) as usize;
+        let attached = ATTACHED.with(|a| {
+            a.borrow()
+                .as_ref()
+                .filter(|(pool, _)| *pool == id)
+                .map(|(_, thread)| thread.clone())
+        });
+        if let Some(thread) = attached {
+            if self.jobs.read().is_none() {
+                respond_status(&job.respond, StatusCode::SERVICE_UNAVAILABLE);
+                return;
+            }
+            thread.submit(job);
+            return;
+        }
+
         let jobs = self.jobs.read();
         let Some(jobs) = jobs.as_ref() else {
             respond_status(&job.respond, StatusCode::SERVICE_UNAVAILABLE);
             return;
         };
-        let thread = self.next_thread.fetch_add(1, Ordering::Relaxed) % jobs.len();
-        if let Err(mpsc::error::SendError(job)) = jobs[thread].send(job) {
+        let senders = if jobs.io_threads.is_empty() {
+            &jobs.attached
+        } else {
+            &jobs.io_threads
+        };
+        if senders.is_empty() {
+            respond_status(&job.respond, StatusCode::SERVICE_UNAVAILABLE);
+            return;
+        }
+        let thread = self.next_thread.fetch_add(1, Ordering::Relaxed) % senders.len();
+        if let Err(mpsc::error::SendError(job)) = senders[thread].send(job) {
             respond_status(&job.respond, StatusCode::SERVICE_UNAVAILABLE);
         }
     }
@@ -482,7 +574,7 @@ impl ProcessPool {
     fn spawn(&self, zygote: &mut Zygote, queue: &Queue) -> io::Result<UnixStream> {
         let id = self.next_worker.fetch_add(1, Ordering::Relaxed) & 0xff_ffff;
         let (control, worker_control) = UnixStream::pair()?;
-        let pairs = (0..self.io_threads)
+        let pairs = (0..self.lanes)
             .map(|_| UnixStream::pair())
             .collect::<io::Result<Vec<_>>>()?;
 
@@ -531,7 +623,7 @@ impl IoThread {
     fn run(
         pool: Arc<ProcessPool>,
         index: usize,
-        mut jobs: mpsc::UnboundedReceiver<Job>,
+        jobs: mpsc::UnboundedReceiver<Job>,
         sockets: NewSockets,
         stop: tokio::sync::oneshot::Receiver<()>,
     ) {
@@ -545,23 +637,41 @@ impl IoThread {
         let local = tokio::task::LocalSet::new();
 
         local.block_on(&runtime, async move {
-            let thread = Rc::new(Self {
-                pool,
-                base: index * SLOTS_PER_THREAD,
-                pending: RefCell::new((0..SLOTS_PER_THREAD).map(|_| None).collect()),
-                in_flight: Cell::new(0),
-                free: RefCell::new((0..SLOTS_PER_THREAD as u32).rev().collect()),
-                encoder: RefCell::new(Vec::new()),
-            });
-            tokio::task::spawn_local(thread.clone().accept(sockets));
-            tokio::task::spawn_local(thread.clone().sweep());
-
-            while let Some(job) = jobs.recv().await {
-                thread.submit(job);
-            }
-            // The pool stops: the queued requests still run, their responses come through here.
+            let _thread = Self::start(pool, index, jobs, sockets);
+            // Once the pool stopped: the queued requests still run, their responses come through
+            // this thread.
             let _ = stop.await;
         });
+    }
+
+    /// The state of the thread that has the slots `index`, and its tasks on the current
+    /// `LocalSet`: the sockets of the new workers, the withdrawal of requests, and the requests
+    /// of the other threads.
+    fn start(
+        pool: Arc<ProcessPool>,
+        index: usize,
+        mut jobs: mpsc::UnboundedReceiver<Job>,
+        sockets: NewSockets,
+    ) -> Rc<Self> {
+        let thread = Rc::new(Self {
+            pool,
+            base: index * SLOTS_PER_THREAD,
+            pending: RefCell::new((0..SLOTS_PER_THREAD).map(|_| None).collect()),
+            in_flight: Cell::new(0),
+            free: RefCell::new((0..SLOTS_PER_THREAD as u32).rev().collect()),
+            encoder: RefCell::new(Vec::new()),
+        });
+        tokio::task::spawn_local(thread.clone().accept(sockets));
+        tokio::task::spawn_local(thread.clone().sweep());
+        tokio::task::spawn_local({
+            let thread = thread.clone();
+            async move {
+                while let Some(job) = jobs.recv().await {
+                    thread.submit(job);
+                }
+            }
+        });
+        thread
     }
 
     fn slot(&self, local: u32) -> &std::sync::atomic::AtomicU64 {

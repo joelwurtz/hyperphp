@@ -113,6 +113,12 @@ fn main() -> ExitCode {
         &listeners,
         ServerOptions {
             io_threads: config.io_threads(),
+            on_thread_start: {
+                let pool = pool.clone();
+                std::sync::Arc::new(move || {
+                    pool.attach_current_thread();
+                })
+            },
             header_read_timeout: Duration::from_secs(10),
             shutdown_timeout: config.shutdown_timeout,
         },
@@ -162,9 +168,11 @@ fn main() -> ExitCode {
 }
 
 fn start_pool(config: &Config, root: &std::path::Path, mode: PoolMode) -> Result<Pool, hyperphp_tower::PoolError> {
+    // The HTTP threads queue their requests themselves.
     let mut pool = Pool::builder()
         .workers(config.workers())
-        .io_threads(config.io_threads())
+        .io_threads(0)
+        .attached_threads(config.io_threads())
         .queue_size(config.queue_size)
         .max_requests(config.max_requests);
     if let Some(path) = &config.php_ini {

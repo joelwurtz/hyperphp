@@ -12,7 +12,7 @@ A workspace: `Cargo.toml` at the root only declares it.
 | Path | What it does |
 | --- | --- |
 | `crates/hyperphp-sapi` | The SAPI, without hyper, tower or tokio. `engine.rs` (startup, php.ini, one engine per process), `sapi.rs` (callbacks, through `SG(server_context)`), `request.rs` (`Job`, body, `ResponseWriter`, `Link`), `worker.rs` (`JobSource`, the request loop and worker mode), `module.rs` (`hyperphp_handle_request()`), `signals.rs` (PHP timers), `threads.rs` (`threads` feature: `ThreadPool`). |
-| `crates/hyperphp-process` | The worker processes. `pool.rs`: the master side (`ProcessPool`, its IO threads, one `IoThread` state each) and the worker side (`WorkerJobs`, `WorkerLink`). `shm.rs`: shared memory and the table of request states. `zygote.rs`: `run_zygote_if_needed`, the process that starts PHP once and forks the workers. `ipc.rs`: the frames between a worker and an IO thread, and the configuration the zygote gets. |
+| `crates/hyperphp-process` | The worker processes. `pool.rs`: the master side (`ProcessPool`, one `IoThread` state per lane: its own IO threads, or the threads of the program that attach, as the binary's HTTP threads) and the worker side (`WorkerJobs`, `WorkerLink`). `shm.rs`: shared memory and the table of request states. `zygote.rs`: `run_zygote_if_needed`, the process that starts PHP once and forks the workers. `ipc.rs`: the frames between a worker and an IO thread, and the configuration the zygote gets. |
 | `crates/hyperphp-tower` | The library API: `Pool` (threads or processes, `threads` and `process` features), `PhpLayer`/`PhpService`, `ResolveScript`, `PhpScript`, `FrontController`. `request.rs`: `$_SERVER`, the request body, the response. `examples/axum.rs`, `tests/layer.rs` (custom `main`: the zygote needs `run_zygote_if_needed` first). |
 | `crates/hyperphp` | The binary. `main.rs` (options, mode, signals, pool, layer), `server/` (the accept thread, and the HTTP threads: a tokio current-thread runtime and a `LocalSet` each, hyper-util `auto`, HTTP/1.1 and h2c), `resolve.rs` (routing as nginx: `PATH_INFO`, index, fallback, worker script), `files.rs` (tower-http `ServeDir`, 403 outside of the root). |
 | `tests/server.rs` | Integration tests of the binary (a `[[test]]` of `crates/hyperphp`): start it on `tests/fixtures/` and check what HTTP clients get. |
@@ -61,7 +61,11 @@ Breaking one of these does not always fail a test at once. Keep them in mind for
 
   `slow_requests_are_shared_between_clients` and
   `process_queue_with_large_requests_is_shared_between_clients` guard this: keep them passing.
-- **File descriptors.** The master holds one socket per (IO thread, worker) pair. `main` raises
+- **Attached threads.** A thread that attached to the `ProcessPool` (`attach_current_thread`) queues
+  its requests itself, from its `LocalSet`: the binary's HTTP threads do, to skip a hop. A request
+  from any other thread goes through a channel to an IO thread of the pool, or to an attached
+  thread when the pool has none.
+- **File descriptors.** The master holds one socket per (IO thread or attached thread, worker) pair. `main` raises
   the soft `RLIMIT_NOFILE` to the hard limit.
 
 ## Building

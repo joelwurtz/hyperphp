@@ -14,6 +14,7 @@
 //!     let pool = ProcessPool::start(ProcessPoolConfig {
 //!         workers: 4,
 //!         io_threads: 2,
+//!         attached_threads: 0,
 //!         engine: Default::default(),
 //!         options: Default::default(),
 //!         max_requests: 0,
