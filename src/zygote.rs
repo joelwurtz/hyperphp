@@ -185,6 +185,7 @@ pub fn run(config: &Config, root: &Path, fd: RawFd) -> ExitCode {
             Ok(ForkResult::Child) => {
                 // SAFETY: closes the socket to the master in the child only, the parent keeps it.
                 unsafe { libc::close(socket.as_raw_fd()) };
+                engine.init_worker_process();
 
                 let jobs = match worker_jobs(config, &message, fds) {
                     Ok(jobs) => jobs,

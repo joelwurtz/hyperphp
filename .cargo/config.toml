@@ -1,3 +1,3 @@
 [env]
 # Zend symbols that ext-php-rs does not bind by default.
-EXT_PHP_RS_ALLOWED_BINDINGS = "php_handle_auth_data,sapi_send_headers,zend_is_auto_global_str,zend_set_timeout,zend_unset_timeout,zend_ini_long,zend_is_unwind_exit,zend_ini_entry,zend_ini_deactivate,zend_alter_ini_entry_chars,ZEND_INI_STAGE_RUNTIME"
+EXT_PHP_RS_ALLOWED_BINDINGS = "php_handle_auth_data,sapi_send_headers,zend_is_auto_global_str,zend_set_timeout,zend_unset_timeout,zend_ini_long,zend_is_unwind_exit,zend_ini_entry,zend_ini_deactivate,zend_alter_ini_entry_chars,ZEND_INI_STAGE_RUNTIME,php_child_init"

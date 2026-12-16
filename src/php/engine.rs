@@ -2,7 +2,9 @@ use std::{ffi::CString, ptr};
 
 use ext_php_rs::{
     embed::{SapiModule, cleanup_sapi_allocations, ext_php_rs_sapi_shutdown, ext_php_rs_sapi_startup},
-    ffi::{ZEND_RESULT_CODE_SUCCESS, php_module_shutdown, php_module_startup, sapi_shutdown, sapi_startup},
+    ffi::{
+        ZEND_RESULT_CODE_SUCCESS, php_child_init, php_module_shutdown, php_module_startup, sapi_shutdown, sapi_startup,
+    },
 };
 
 use super::sapi;
@@ -55,6 +57,13 @@ impl Engine {
         }
 
         Ok(Self { module, ini_entries })
+    }
+
+    /// Prepares PHP in a worker process, right after the fork: a new key for the free lists of its
+    /// heap, which the worker would share with the zygote and the other workers otherwise.
+    pub fn init_worker_process(&self) {
+        // SAFETY: called in a forked worker process, before it runs PHP.
+        unsafe { php_child_init() };
     }
 
     /// Stops PHP in a worker process, before it exits: closes what the extensions keep open, as
