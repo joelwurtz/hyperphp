@@ -138,7 +138,7 @@ Breaking one of these does not always fail a test at once. Keep them in mind for
 
 ## Git
 
-- Commit and push only when asked. The repository is private (`joelwurtz/hyperphp`, branch
+- Commit and push only when asked. The repository is public (`joelwurtz/hyperphp`, branch
   `main`).
 - Conventional commits in English, with a scope when one fits (`process`, `worker`, `sapi`):
   `perf(process): share one queue between the worker processes`. The subject says what changes
