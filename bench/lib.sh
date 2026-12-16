@@ -27,6 +27,7 @@ PORT=${PORT:-18300}
 HYPERPHP_THREADS=${HYPERPHP_THREADS:-$REPO/target/zts/release/hyperphp}
 HYPERPHP_PROCESS=${HYPERPHP_PROCESS:-$REPO/target/release/hyperphp}
 FRANKENPHP=${FRANKENPHP:-$RUN/bin/frankenphp}
+PHP_FPM=${PHP_FPM:-php-fpm}
 # More hyperphp options, as `-d opcache.jit=tracing`.
 read -r -a HYPERPHP_ARGS <<< "${HYPERPHP_ARGS:-}"
 NGINX_CONF_DIR=${NGINX_CONF_DIR:-/etc/nginx}
@@ -130,7 +131,7 @@ start_server() {
   local cpus=(taskset -c "$SERVER_CPUS")
   case "$server" in
     nginx-fpm)
-      "${cpus[@]}" php-fpm -y "$RUN/php-fpm.conf" > "$log" 2>&1 &
+      "${cpus[@]}" "$PHP_FPM" -y "$RUN/php-fpm.conf" > "$log" 2>&1 &
       "${cpus[@]}" nginx -c "$RUN/nginx.conf" -p "$RUN/nginx" -g 'daemon off;' >> "$log" 2>&1 & ;;
     frankenphp)
       "${cpus[@]}" "$FRANKENPHP" run --config "$RUN/Caddyfile" --adapter caddyfile > "$log" 2>&1 & ;;

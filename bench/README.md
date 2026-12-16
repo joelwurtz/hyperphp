@@ -1,34 +1,73 @@
 # Benchmarks
 
-Two benchmarks compare hyperphp with nginx + php-fpm and FrankenPHP, each in its classic and its
-worker mode:
+hyperphp against nginx + php-fpm and FrankenPHP, on the same PHP (8.6.0):
 
-- `micro.sh`: small scripts (`micro/`), what a server costs around PHP.
 - `symfony.sh`: a Symfony 8.2 application in production mode (`symfony/`): a `Response`, a JSON
   API and a Twig page.
+- `micro.sh`: small scripts and a static file (`micro/`): what the server itself costs.
 
-Each server runs alone on `SERVER_CPUS` (0-11), [oha](https://github.com/hatoo/oha) loads it from
-`CLIENT_CPUS` (12-15). Every server gets `WORKERS` PHP workers (16).
+## Results
+
+Requests per second, 128 clients at once, 16 PHP workers. The server runs on 12 cores, the load
+tool ([oha](https://github.com/hatoo/oha)) on 4 others. PHP 8.6.0 everywhere, without a php.ini:
+opcache on, JIT off.
+
+| | nginx + php-fpm | FrankenPHP | FrankenPHP worker | hyperphp process | hyperphp process worker | hyperphp threads | hyperphp threads worker |
+|---|---|---|---|---|---|---|---|
+| Symfony `/hello` | 18 033 | 16 143 | 33 505 | 17 812 | 71 885 | 16 573 | **76 389** |
+| Symfony `/api/products` (JSON) | 15 296 | 14 224 | 29 120 | 16 187 | 49 559 | 15 604 | **54 156** |
+| Symfony `/products` (Twig) | 8 239 | 7 587 | 12 822 | 8 075 | **14 451** | 7 561 | 14 040 |
+| `hello.php` | 96 678 | 58 018 | 75 606 | 212 841 | 236 367 | 217 429 | **251 594** |
+| `json.php` | 46 266 | 34 386 | 41 729 | 79 053 | 88 055 | 82 759 | **97 784** |
+| `static.txt` (100 KB) | **136 318** | 42 004 | 46 166 | 106 619 | 106 428 | 106 184 | 105 041 |
+
+How to read it:
+
+- **Worker mode** keeps the application in memory between two requests. On Symfony, hyperphp
+  then serves about twice the requests of FrankenPHP in worker mode. On the Twig page, rendering
+  takes most of the time, so the servers are closer.
+- **Without a worker**, Symfony boots on every request, and that costs more than any server: the
+  three are close.
+- **process** (NTS PHP, one process per worker) and **threads** (ZTS PHP, one thread per worker)
+  are about 10 % apart at most.
+- **Static files**: nginx stays ahead. It sends them with `sendfile` (the kernel copies the file
+  to the socket). hyperphp reads them itself, which works the same with HTTP/2.
+
+Every server serves all its clients: with a script that sleeps 10 ms (`sleep.php`, 256 clients),
+each one answers about 1 600 requests per second, the most 16 workers can do.
 
 ## Setup
 
-```sh
-# hyperphp linked to the PHP of php-fpm (`process` mode), in target/release
-cargo build --release
-# hyperphp linked to a ZTS PHP (`threads` mode), in target/zts/release
-PHP_CONFIG=/opt/php-zts/bin/php-config CARGO_TARGET_DIR=target/zts \
-RUSTFLAGS="-L /opt/php-zts/lib -C link-arg=-Wl,-rpath,/opt/php-zts/lib" \
-cargo build --release
+PHP 8.6.0 with its embed SAPI, built twice: NTS (with php-fpm) and ZTS.
 
-# FrankenPHP (static build), the static file of micro/, the Symfony application
+```sh
+# in the php-8.6.0 sources, once with --prefix=/opt/php86-nts --enable-fpm,
+# once with --prefix=/opt/php86-zts --enable-zts
+./configure --prefix=... --disable-all --enable-embed=shared --disable-cgi --disable-phpdbg \
+  --enable-ctype --with-iconv --enable-mbstring --disable-mbregex --enable-intl \
+  --enable-tokenizer --enable-session --enable-filter --enable-dom --enable-xml \
+  --enable-simplexml --with-libxml --enable-posix --enable-pcntl
+make -j && make install
+
+# hyperphp linked to each
+for v in nts zts; do
+  PHP_CONFIG=/opt/php86-$v/bin/php-config CARGO_TARGET_DIR=target/php86-$v \
+  RUSTFLAGS="-C link-arg=-Wl,-rpath,/opt/php86-$v/lib" cargo build --release
+done
+
+# FrankenPHP (its static build has PHP 8.6.0), the static file of micro/, the Symfony application
 bench/setup.sh
 ```
 
-It needs `nginx`, `php-fpm`, `composer`, `oha`, `curl` and `taskset`.
+It needs `nginx`, `composer`, `oha`, `curl` and `taskset`.
 
 ## Run
 
 ```sh
+export PHP_FPM=/opt/php86-nts/sbin/php-fpm \
+  HYPERPHP_PROCESS=$PWD/target/php86-nts/release/hyperphp \
+  HYPERPHP_THREADS=$PWD/target/php86-zts/release/hyperphp
+
 bench/symfony.sh                                   # every server, every route
 SMOKE=1 bench/symfony.sh                           # same responses everywhere?
 RUNTIME=1 bench/symfony.sh                         # PHP version, php.ini, opcache of each server
@@ -41,80 +80,11 @@ SERVERS="nginx-fpm hyperphp-process" WORKERS=24 DURATION=30s bench/micro.sh
 | `SCENARIOS` | `route:concurrency` pairs, see the scripts |
 | `WORKERS`, `DURATION`, `WARMUP` | `16`, `10s`, `2s` |
 | `SERVER_CPUS`, `CLIENT_CPUS` | `0-11`, `12-15` |
-| `HYPERPHP_THREADS`, `HYPERPHP_PROCESS`, `FRANKENPHP` | the paths above |
+| `PHP_FPM` | `php-fpm` |
+| `HYPERPHP_THREADS`, `HYPERPHP_PROCESS`, `FRANKENPHP` | `target/zts/release/hyperphp`, `target/release/hyperphp`, `bench/.run/bin/frankenphp` |
 | `HYPERPHP_ARGS` | more hyperphp options, as `-d opcache.jit=tracing` |
 
 The results go to `bench/.run/*.csv`, the logs of the servers to `bench/.run/logs/`.
 
-Before comparing numbers, compare the PHP of the servers (`RUNTIME=1`): version, ZTS, php.ini,
-opcache, JIT, extensions. php-fpm and `hyperphp-process` run the same PHP with the same php.ini.
-FrankenPHP runs the PHP of its static build.
-
-## Results
-
-16 cores (12 for the server), PHP 8.5.13 (FrankenPHP 1.14.1: PHP 8.6.0), opcache on, JIT off, no
-preload, 16 workers. Requests per second, p99 latency in brackets.
-
-The `hyperphp process` columns of the Symfony and Micro tables are those of an earlier design of `process`
-mode (one queue in the master, a socket per worker): see [the queue of `process`
-mode](#the-queue-of-process-mode) for the current one.
-
-### Symfony
-
-| Route, concurrency | nginx + FPM | FrankenPHP | FrankenPHP worker | hyperphp threads | hyperphp process | hyperphp threads worker | hyperphp process worker |
-|---|---|---|---|---|---|---|---|
-| `/hello`, 16 | 15 645 | 13 560 | 32 856 | 14 206 | 14 941 | 48 904 | 41 681 |
-| `/hello`, 128 | 16 219 (9.7 ms) | 15 085 (20 ms) | 34 279 (11 ms) | 15 301 | 16 634 | 68 606 (5.3 ms) | 57 651 (4.4 ms) |
-| `/api/products`, 16 | 13 718 | 11 967 | 25 731 | 12 834 | 12 966 | 36 863 | 30 817 |
-| `/api/products`, 128 | 14 142 | 13 256 | 27 198 (13 ms) | 14 165 | 14 764 | 48 689 (6.2 ms) | 40 247 (5.8 ms) |
-| `/products` (Twig), 16 | 7 158 | 6 661 | 10 730 | 6 476 | 6 539 | 11 117 | 11 588 |
-| `/products` (Twig), 128 | 7 293 (22 ms) | 6 998 (26 ms) | 11 732 (20 ms) | 6 978 | 7 429 | 12 394 (15 ms) | 12 701 (13 ms) |
-
-Without a worker, booting the Symfony kernel on each request costs more than any server. In
-worker mode, hyperphp serves about twice the requests of FrankenPHP on the light routes. Twig
-rendering dominates the page: there the servers are close.
-
-24 workers instead of 16 change nothing (±5 %): these routes only use the CPU, which 16 workers
-already fill.
-
-With the JIT (`HYPERPHP_ARGS="-d opcache.jit=tracing -d opcache.jit_buffer_size=128M"`), hyperphp
-threads worker only:
-
-| Route, concurrency | JIT off | JIT on |
-|---|---|---|
-| `/hello`, 16 | 48 904 | 54 788 (+12 %) |
-| `/hello`, 128 | 68 606 (5.3 ms) | 81 158 (4.6 ms), +18 % |
-| `/api/products`, 16 | 36 863 | 41 959 (+14 %) |
-| `/api/products`, 128 | 48 689 (6.2 ms) | 56 623 (5.7 ms), +16 % |
-| `/products` (Twig), 16 | 11 117 | 15 954 (+44 %) |
-| `/products` (Twig), 128 | 12 394 (15 ms) | 17 344 (11 ms), +40 % |
-
-### Micro
-
-| Script, concurrency | nginx + FPM | FrankenPHP | FrankenPHP worker | hyperphp threads | hyperphp threads worker | hyperphp process | hyperphp process worker |
-|---|---|---|---|---|---|---|---|
-| `hello.php`, 16 | 79 534 | 55 067 | 68 394 | 123 272 | 167 909 | 86 830 | 106 883 |
-| `hello.php`, 128 | 85 140 | 58 520 | 74 229 | 203 493 | 222 132 | 158 539 | 206 401 |
-| `json.php`, 128 | 40 253 | 33 981 | 39 237 | 75 233 | 86 557 | 63 733 | 71 490 |
-| `static.txt` (100 KB), 128 | 76 662 | 39 016 | 38 057 | 42 177 | 40 817 | 42 337 | 40 218 |
-| `sleep.php` (10 ms), 256 | 1 576 | 1 603 | 1 607 | 1 585 | 1 588 | 1 580 | 1 583 |
-
-`sleep.php` checks that every client gets served: 16 workers serve at most 1 600 requests of
-10 ms per second, so 256 clients wait 256 / 1 600 = 160 ms (Little's law). Every server is at
-162 ms (p50).
-
-### The queue of `process` mode
-
-The current `process` mode (16 workers, 4 HTTP threads), against two other designs measured the
-same day: the earlier one (one queue in the master, a socket per worker) and a queue on a Linux
-`SOCK_SEQPACKET` socket that every worker reads, with a reply socket per HTTP thread.
-
-| Route, concurrency | current | `SOCK_SEQPACKET` | earlier | current, worker | `SOCK_SEQPACKET`, worker | earlier, worker |
-|---|---|---|---|---|---|---|
-| `hello.php`, 16 | 140 815 | 136 442 | 113 537 | 170 964 | 162 025 | 137 092 |
-| `hello.php`, 128 | 210 311 | 186 378 | 153 968 | 222 067 | 200 117 | 179 044 |
-| `json.php`, 128 | 76 450 | 71 861 | 63 913 | 83 849 | 79 184 | 72 699 |
-| `sleep.php` (10 ms), 256, p99 | 162 ms | 162 ms | 217 ms | 163 ms | 162 ms | 213 ms |
-| Symfony `/hello`, 128 | 18 192 | 18 289 | 17 125 | 69 755 | 65 200 | 58 166 |
-| Symfony `/api/products`, 128 | 16 286 | 16 407 | 15 295 | 49 098 | 47 574 | 42 490 |
-| Symfony `/products` (Twig), 128 | 8 034 | 7 992 | 7 864 | 14 520 | 14 746 | 13 868 |
+Before comparing numbers, check with `RUNTIME=1` that every server runs the same PHP: version,
+php.ini, opcache, JIT.
