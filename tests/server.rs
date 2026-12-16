@@ -180,6 +180,34 @@ fn server_variables() {
     }
 }
 
+/// The status line of an HTTP/1.1 response to a GET of `path`.
+fn status_line(server: &Server, path: &str) -> String {
+    let mut stream = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+    write!(stream, "GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    response.lines().next().unwrap_or_default().to_string()
+}
+
+#[test]
+fn reason_phrase_set_by_php() {
+    for mode in modes() {
+        let server = Server::start(mode, &["--workers", "1"]);
+        assert_eq!(
+            status_line(&server, "/reason.php"),
+            "HTTP/1.1 399 Choose Your Own Adventure"
+        );
+        assert_eq!(
+            status_line(&server, "/reason.php?code=299&redirect"),
+            "HTTP/1.1 302 Found"
+        );
+        assert_eq!(
+            status_line(&server, "/status.php?code=418"),
+            "HTTP/1.1 418 I'm a teapot"
+        );
+    }
+}
+
 #[test]
 fn routing() {
     let server = Server::start("process", &["--workers", "1"]);

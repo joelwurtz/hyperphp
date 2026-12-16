@@ -980,6 +980,7 @@ dependencies = [
  "http",
  "http-body",
  "http-body-util",
+ "hyper",
  "hyperphp-process",
  "hyperphp-sapi",
  "libc",

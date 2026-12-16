@@ -204,6 +204,9 @@ impl RequestBody {
 #[derive(Debug, Clone)]
 pub struct ResponseHead {
     pub status: StatusCode,
+    /// The reason phrase PHP set with the status line (`header("HTTP/1.1 399 Custom")`), sent
+    /// instead of the one of the code.
+    pub reason: Option<Bytes>,
     pub headers: Vec<(HeaderName, HeaderValue)>,
 }
 
@@ -211,6 +214,7 @@ impl ResponseHead {
     pub fn status(status: StatusCode) -> Self {
         Self {
             status,
+            reason: None,
             headers: Vec::new(),
         }
     }

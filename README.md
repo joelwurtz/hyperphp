@@ -113,6 +113,8 @@ while (hyperphp_handle_request($handler)) {
   does not hold a PHP worker. Larger bodies are streamed to PHP.
 - A response below 64 KiB that does not call `flush()` goes out in one piece with a
   `content-length`. Larger responses, and `flush()`, stream the output as PHP writes it.
+- The reason phrase PHP sets with a status line (`header('HTTP/1.1 399 Custom')`) goes out in the
+  HTTP/1.1 status line.
 - `$_SERVER` follows php-fpm behind nginx: `SCRIPT_NAME`, `PATH_INFO`, `PHP_SELF`,
   `DOCUMENT_ROOT`, `REMOTE_ADDR`, `HTTP_*` (without `HTTP_PROXY`, httpoxy), `PHP_AUTH_*`, …
 - Routing: `/a.php/b` runs `a.php` with `PATH_INFO=/b`. A directory runs its `--index`. Other

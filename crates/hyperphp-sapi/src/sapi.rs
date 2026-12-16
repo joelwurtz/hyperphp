@@ -112,6 +112,9 @@ extern "C" fn send_headers(headers: *mut sapi_headers_struct) -> c_int {
 
     let mut head = ResponseHead {
         status,
+        // SAFETY: null, or the status line PHP keeps until the headers are sent.
+        reason: unsafe { headers.http_status_line.as_ref() }
+            .and_then(|_| reason_phrase(unsafe { CStr::from_ptr(headers.http_status_line) }.to_bytes(), status)),
         headers: Vec::with_capacity(8),
     };
 
@@ -124,6 +127,15 @@ extern "C" fn send_headers(headers: *mut sapi_headers_struct) -> c_int {
     context.writer.set_head(head);
 
     SAPI_HEADER_SENT_SUCCESSFULLY
+}
+
+/// The reason phrase of a status line `HTTP/1.1 399 Choose Your Own Adventure`, when its code is
+/// `status`: PHP drops the line when the code changes afterwards, but check anyway.
+fn reason_phrase(line: &[u8], status: StatusCode) -> Option<bytes::Bytes> {
+    let mut parts = line.splitn(3, |&b| b == b' ');
+    let (_version, code, reason) = (parts.next()?, parts.next()?, parts.next()?);
+    let reason = reason.trim_ascii();
+    (code == status.as_str().as_bytes() && !reason.is_empty()).then(|| bytes::Bytes::copy_from_slice(reason))
 }
 
 fn parse_header(header: &sapi_header_struct) -> Option<(HeaderName, HeaderValue)> {
@@ -212,6 +224,17 @@ mod tests {
             header: line.as_ptr().cast_mut().cast(),
             header_len: line.len(),
         })
+    }
+
+    #[test]
+    fn reason_phrases() {
+        let status = StatusCode::from_u16(399).unwrap();
+        assert_eq!(
+            reason_phrase(b"HTTP/1.1 399 Choose Your Own Adventure", status).as_deref(),
+            Some(&b"Choose Your Own Adventure"[..])
+        );
+        assert_eq!(reason_phrase(b"HTTP/1.1 399", status), None);
+        assert_eq!(reason_phrase(b"HTTP/1.1 404 Not Found", status), None);
     }
 
     #[test]

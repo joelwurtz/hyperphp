@@ -22,6 +22,8 @@ futures-core.workspace = true
 http.workspace = true
 http-body.workspace = true
 http-body-util.workspace = true
+# The reason phrase of the status line (`hyper::ext::ReasonPhrase`).
+hyper = { version = "1.13", features = ["http1"] }
 percent-encoding.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

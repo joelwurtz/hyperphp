@@ -284,6 +284,7 @@ pub fn decode_request(data: &[u8]) -> io::Result<(RequestInfo, ServerVars, Bytes
 
 pub fn encode_head(head: &ResponseHead, e: &mut Encoder) {
     e.u16(head.status.as_u16());
+    e.optional(head.reason.as_deref());
     e.u32(head.headers.len() as u32);
     for (name, value) in &head.headers {
         e.bytes(name.as_str().as_bytes());
@@ -295,6 +296,10 @@ pub fn encode_head(head: &ResponseHead, e: &mut Encoder) {
 pub fn decode_head(data: &[u8]) -> io::Result<(ResponseHead, usize)> {
     let mut d = Decoder::new(data);
     let status = StatusCode::from_u16(d.u16()?).map_err(|_| invalid())?;
+    let reason = match d.u8()? {
+        0 => None,
+        _ => Some(Bytes::copy_from_slice(d.bytes()?)),
+    };
     let count = d.u32()? as usize;
     let mut headers = Vec::with_capacity(count.min(256));
 
@@ -305,7 +310,14 @@ pub fn decode_head(data: &[u8]) -> io::Result<(ResponseHead, usize)> {
     }
 
     let offset = data.len() - d.rest().len();
-    Ok((ResponseHead { status, headers }, offset))
+    Ok((
+        ResponseHead {
+            status,
+            reason,
+            headers,
+        },
+        offset,
+    ))
 }
 
 /// What the zygote needs from the master: how to start PHP, and what its workers run.
@@ -427,6 +439,7 @@ mod tests {
     fn heads() {
         let head = ResponseHead {
             status: StatusCode::NOT_FOUND,
+            reason: Some(Bytes::from_static(b"Gone Fishing")),
             headers: vec![
                 (HeaderName::from_static("x-a"), HeaderValue::from_static("1")),
                 (HeaderName::from_static("x-a"), HeaderValue::from_static("2")),
@@ -438,6 +451,7 @@ mod tests {
 
         let (decoded, offset) = decode_head(&e.0).unwrap();
         assert_eq!(decoded.status, StatusCode::NOT_FOUND);
+        assert_eq!(decoded.reason, head.reason);
         assert_eq!(decoded.headers, head.headers);
         assert_eq!(&e.0[offset..], b"body");
     }

@@ -49,6 +49,12 @@ pub(crate) fn response(start: ResponseStart) -> Response<PhpBody> {
 
     let mut response = Response::new(body);
     *response.status_mut() = head.status;
+    // HTTP/1.1 sends it in the status line, HTTP/2 has none.
+    if let Some(reason) = head.reason
+        && let Ok(reason) = hyper::ext::ReasonPhrase::try_from(reason)
+    {
+        response.extensions_mut().insert(reason);
+    }
     let headers = response.headers_mut();
     headers.reserve(head.headers.len());
 
