@@ -103,7 +103,7 @@ impl JobSource for flume::Receiver<Job> {
 /// Runs the requests of `jobs` on this thread, until the server stops.
 ///
 /// The thread must have its PHP globals: the thread that started PHP, or a thread with a
-/// [`PhpThreadGuard`](ext_php_rs::embed::PhpThreadGuard) with a thread safe PHP. Without ZTS, PHP only knows the stack of the thread
+/// [`PhpThreadGuard`](ext_php_rs::sapi::PhpThreadGuard) with a thread safe PHP. Without ZTS, PHP only knows the stack of the thread
 /// that started it (`zend_call_stack_init`), so only that thread can run requests.
 pub fn work(jobs: &Arc<dyn JobSource>, options: &WorkerOptions) {
     crate::signals::unblock_php_timers();

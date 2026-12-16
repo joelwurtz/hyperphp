@@ -8,10 +8,10 @@ use std::{
 };
 
 use ext_php_rs::{
-    embed::{SapiModule, cleanup_sapi_allocations, ext_php_rs_sapi_shutdown, ext_php_rs_sapi_startup},
     ffi::{
         ZEND_RESULT_CODE_SUCCESS, php_child_init, php_module_shutdown, php_module_startup, sapi_shutdown, sapi_startup,
     },
+    sapi::{SapiModule, cleanup_sapi_allocations, ext_php_rs_sapi_shutdown, ext_php_rs_sapi_startup},
 };
 
 use crate::sapi;

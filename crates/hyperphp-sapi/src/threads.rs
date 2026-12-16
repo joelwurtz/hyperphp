@@ -3,7 +3,7 @@
 
 use std::{sync::Arc, thread::JoinHandle};
 
-use ext_php_rs::embed::PhpThreadGuard;
+use ext_php_rs::sapi::PhpThreadGuard;
 use parking_lot::Mutex;
 
 use crate::{

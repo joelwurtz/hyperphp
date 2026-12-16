@@ -1,17 +1,14 @@
 fn main() {
-    // Without `static-php`, ext-php-rs links the `libphp` of `PHP_CONFIG` (or `php-config` on
-    // `PATH`), which must be built with `--enable-embed`.
-    #[cfg(feature = "static-php")]
+    // ext-php-rs links no PHP: link the `libphp` of `PHP_CONFIG` (or `php-config` on `PATH`). PHP
+    // only builds a `libphp` with `--enable-embed`. With `static-php`, the binary links PHP itself.
+    #[cfg(not(feature = "static-php"))]
     {
-        let php = ext_php_rs_build::PhpBinaryBuild::new()
-            .extension("ctype")
-            .extension("mbstring")
-            .extension("tokenizer")
-            .extension("filter")
-            .extension("session")
-            .configure_arg("--disable-mbregex")
-            .build()
-            .expect("failed to build PHP");
-        println!("cargo:rustc-env=HYPERPHP_PHP_VERSION={}", php.version);
+        use std::{env, path::PathBuf};
+
+        println!("cargo:rerun-if-env-changed=PHP_CONFIG");
+        let php_config = env::var_os("PHP_CONFIG").map_or_else(|| PathBuf::from("php-config"), PathBuf::from);
+        let lib_dir = ext_php_rs_build::embed_lib_dir(&php_config).expect("failed to find the library of PHP");
+        println!("cargo:rustc-link-search=native={}", lib_dir.display());
+        println!("cargo:rustc-link-lib=php");
     }
 }

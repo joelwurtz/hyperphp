@@ -13,7 +13,7 @@ hyperphp-sapi = { path = "crates/hyperphp-sapi" }
 hyperphp-process = { path = "crates/hyperphp-process" }
 hyperphp-tower = { path = "crates/hyperphp-tower", default-features = false }
 
-ext-php-rs = { git = "https://github.com/extphprs/ext-php-rs", branch = "main", features = ["embed"] }
+ext-php-rs = { git = "https://github.com/extphprs/ext-php-rs", branch = "main", features = ["sapi"] }
 ext-php-rs-build = { git = "https://github.com/extphprs/ext-php-rs", branch = "main" }
 
 bytes = "1.11"

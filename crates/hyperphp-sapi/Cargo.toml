@@ -10,8 +10,8 @@ publish.workspace = true
 default = []
 # PHP threads in this process: needs a thread safe (ZTS) PHP.
 threads = []
-# Build php-src and link it statically (ext-php-rs `PhpBinaryBuild`).
-static-php = ["dep:ext-php-rs-build"]
+# Do not link the `libphp` of an installed PHP: the binary links PHP itself (ext-php-rs `PhpBinaryBuild`).
+static-php = []
 
 [dependencies]
 ext-php-rs.workspace = true
@@ -24,4 +24,4 @@ thiserror.workspace = true
 tracing.workspace = true
 
 [build-dependencies]
-ext-php-rs-build = { workspace = true, optional = true }
+ext-php-rs-build.workspace = true

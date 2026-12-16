@@ -8,11 +8,11 @@ use std::{
 
 use ext_php_rs::{
     builders::SapiBuilder,
-    embed::SapiModule,
     ffi::{
         ZEND_RESULT_CODE_FAILURE, ZEND_RESULT_CODE_SUCCESS, ext_php_rs_sapi_globals, php_register_variable_safe,
         sapi_header_struct, sapi_headers_struct, sapi_send_headers,
     },
+    sapi::SapiModule,
     types::Zval,
 };
 use http::{HeaderName, HeaderValue, StatusCode};

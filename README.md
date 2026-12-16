@@ -157,8 +157,13 @@ cargo build --release --features threads
 ```
 
 The `static-php` feature builds php-src and links it into the binary instead
-(`ext_php_rs_build::PhpBinaryBuild`, see `crates/hyperphp-sapi/build.rs`). This path is not tested
-yet.
+(`ext_php_rs_build::PhpBinaryBuild`, see `crates/hyperphp/build.rs`). It downloads the version of
+`php-config`, whose headers it builds against: that PHP needs no embed SAPI. The binary loads no
+`libphp` at run time:
+
+```sh
+cargo build --release --features static-php
+```
 
 ## Use as a library
 

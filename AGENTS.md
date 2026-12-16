@@ -86,6 +86,9 @@ Breaking one of these does not always fail a test at once. Keep them in mind for
 
   The benchmarks expect it in `target/zts/release/hyperphp`. A PHP under `/tmp` goes away on
   reboot.
+- ext-php-rs runs with its `sapi` feature, which links no PHP. `hyperphp-sapi/build.rs` links the
+  `libphp` of `php-config`. With `static-php`, `hyperphp/build.rs` builds php-src and links it
+  instead: `PhpBinaryBuild` only works in the build script of a binary.
 - The ext-php-rs build bakes in the PHP it found. After a switch to another PHP at the same
   target directory, run `cargo clean -p ext-php-rs`.
 - Zend symbols that ext-php-rs does not bind go in `EXT_PHP_RS_ALLOWED_BINDINGS`
