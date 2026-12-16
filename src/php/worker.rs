@@ -378,7 +378,7 @@ unsafe fn finish(context: &mut Context) {
     // SAFETY: guaranteed by the caller.
     unsafe {
         let _ = try_catch(|| php_output_end_all());
-        if (*ext_php_rs_sapi_globals()).headers_sent == 0 {
+        if (*ext_php_rs_sapi_globals()).headers_sent == Default::default() {
             sapi_send_headers();
         }
     }
@@ -435,7 +435,7 @@ pub fn handle_request(handler: &ZendCallable) -> bool {
         zend_is_auto_global_str(c"_SERVER".as_ptr(), 7);
         zend_is_auto_global_str(c"_REQUEST".as_ptr(), 8);
 
-        let limit = zend_ini_long(c"max_execution_time".as_ptr(), 18, 0);
+        let limit = zend_ini_long(c"max_execution_time".as_ptr(), 18, Default::default());
         if limit > 0 {
             zend_set_timeout(limit, false);
         }
@@ -456,7 +456,7 @@ pub fn handle_request(handler: &ZendCallable) -> bool {
         // SAFETY: the request of `state.current` is active on this thread.
         unsafe {
             let globals = &mut *ext_php_rs_sapi_globals();
-            if globals.headers_sent == 0 {
+            if globals.headers_sent == Default::default() {
                 globals.sapi_headers.http_response_code = 500;
             }
         }
