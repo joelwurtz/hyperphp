@@ -115,9 +115,7 @@ impl App {
                     return status(StatusCode::SERVICE_UNAVAILABLE);
                 }
             },
-            Dispatch::Remote(pool) => {
-                pool.submit(job);
-            }
+            Dispatch::Remote(pool) => pool.submit(job),
         }
 
         let Ok(start) = response.await else {

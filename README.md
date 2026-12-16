@@ -14,7 +14,7 @@ PHP is not thread safe unless it is built with ZTS, so hyperphp has two modes:
 | Mode      | PHP     | How it runs                                                                    |
 | --------- | ------- | ------------------------------------------------------------------------------ |
 | `threads` | ZTS     | One process. A pool of PHP threads takes the requests from one shared queue.  |
-| `process` | NTS/ZTS | The same HTTP threads and queue, PHP runs in worker processes, like php-fpm.  |
+| `process` | NTS/ZTS | The same HTTP threads, PHP runs in worker processes that share a queue.       |
 
 `--mode auto` (the default) picks `threads` with a ZTS PHP, `process` otherwise.
 
@@ -39,28 +39,34 @@ accept thread ──round robin──> HTTP threads (one tokio current-thread ru
 ### `process`
 
 ```
-HTTP threads, as in `threads` mode                     (master, no PHP)
-      │ a free worker? run the request on it, from this thread
-      │ none? queue the request, first in first out
-      ▼
-worker process ◀──unix socket──▶ the task that drives it: when done, it sends the next
-      ▲ fork                      request of the queue at once, on the same thread
-zygote: PHP started once (MINIT, opcache)
+HTTP threads, as in `threads` mode                           (master, no PHP)
+   │ request in shared memory, entry in the ring, one byte in the pipe
+   ▼
+queue: ring of requests in shared memory + pipe ──▶ a free worker reads a byte, takes the oldest
+   ▲                                                 entry
+   └── socket pair (HTTP thread, worker) ◀── response, and the body as PHP reads it
+                                              ▲ fork
+                                 zygote: PHP started once (MINIT, opcache)
 ```
 
-- The requests wait for a worker in one queue, in the order they came, whatever their
-  connection: a slow script does not hold the other clients.
-- When a worker is done, the task that drives it takes the next request of the queue and sends it
-  at once, on the same thread and socket. A worker only gets free when the queue is empty.
+- A free worker takes the next request itself, in the order they came, whatever their connection:
+  no request waits behind a busy worker, and a slow script does not hold the other clients. The
+  pipe counts the requests in the ring, and the kernel wakes one waiting worker per byte.
+- The request goes in shared memory, or over the socket when it is larger than 16 KiB. The worker
+  answers on its socket with the HTTP thread that has the request, and asks it for the rest of the
+  body as PHP reads it.
+- A table in shared memory has the state of each request (queued, taken by a worker, given up by
+  its client), changed with atomic operations: a request that timed out in the queue, or whose
+  client went away, is withdrawn and never runs. A worker sees a client that went away when PHP
+  writes output, and drops it.
 - The zygote starts PHP once and forks the workers, as the php-fpm master does: they share the
   opcache memory. The master runs threads, so it starts the zygote by running its own binary
   again.
-- A worker gets the request and its buffered body over its socket, asks for the rest of the body
-  as PHP reads it, and sends the response back as PHP writes it.
-- The master replaces a worker that exits, and a worker after `--max-requests N` requests.
-  `SIGHUP` starts a new zygote, which reads the php.ini again, and replaces every worker.
+- The master replaces a worker that exits: the request it ran ends with a 500. It also replaces a
+  worker after `--max-requests N` requests. `SIGHUP` starts a new zygote, which reads the php.ini
+  again, and replaces every worker once the requests queued before are served.
 
-Both modes stop gracefully on `SIGTERM`, `SIGINT` or `SIGQUIT`: the requests in flight finish.
+All modes stop gracefully on `SIGTERM`, `SIGINT` or `SIGQUIT`: the requests in flight finish.
 
 ## Worker mode
 

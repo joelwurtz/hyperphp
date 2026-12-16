@@ -5,9 +5,6 @@
 //! `hyperphp_handle_request()`: the state it builds (a booted framework) stays from one request to
 //! the next.
 
-use parking_lot::Mutex;
-
-use crate::ipc::{self, Conn};
 use std::{
     cell::Cell,
     ffi::{CStr, CString},
@@ -62,8 +59,8 @@ pub struct WorkerScript {
 pub enum Jobs {
     /// The queue of the HTTP threads of this process.
     Local(flume::Receiver<Job>),
-    /// The master, from a worker process.
-    Remote(Arc<Mutex<Conn>>),
+    /// The queue of the worker processes, from a worker process.
+    Remote(Arc<crate::process::WorkerJobs>),
 }
 
 impl Jobs {
@@ -85,38 +82,7 @@ impl Jobs {
                     body,
                 }))
             }
-            Self::Remote(conn) => {
-                let (info, server_vars, buffered, more) = {
-                    let mut conn = conn.lock();
-                    let request = match conn.recv() {
-                        Ok((ipc::REQUEST, request)) => ipc::decode_request(&request),
-                        Ok((tag, _)) => Err(std::io::Error::other(format!("unexpected frame {tag}"))),
-                        Err(err) => Err(err),
-                    };
-                    let request = match request {
-                        Ok(request) => request,
-                        // The master is gone, or retires this worker.
-                        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return None,
-                        Err(err) => {
-                            tracing::error!("cannot read a request from the master: {err}");
-                            return None;
-                        }
-                    };
-                    conn.request_open = true;
-                    request
-                };
-
-                Some(Box::new(Context {
-                    writer: ResponseWriter::remote(conn.clone(), info.head_only),
-                    info,
-                    server_vars,
-                    body: RequestBody::Remote {
-                        buffered,
-                        conn: conn.clone(),
-                        more,
-                    },
-                }))
-            }
+            Self::Remote(jobs) => jobs.recv(),
         }
     }
 }

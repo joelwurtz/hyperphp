@@ -11,7 +11,23 @@ use http::{HeaderName, HeaderValue, StatusCode};
 use parking_lot::Mutex;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::ipc::{self, Conn};
+use crate::ipc;
+
+/// The way from a worker process to the master: one request at a time.
+pub trait Link: Send {
+    /// Sends a frame of the response, or `READ_BODY`.
+    fn send(&mut self, tag: u8, parts: &[&[u8]]) -> std::io::Result<()>;
+    /// The next chunk of the body, empty or `None` at its end.
+    fn read_body(&mut self) -> Option<Bytes>;
+    /// The response ended: the master no longer serves the body.
+    fn end(&mut self);
+    /// The client went away.
+    fn cancelled(&self) -> bool {
+        false
+    }
+}
+
+pub type SharedLink = Arc<Mutex<dyn Link>>;
 
 /// Output kept before the response starts: a response this small goes out in one piece, with a
 /// `content-length`.
@@ -126,7 +142,7 @@ pub enum RequestBody {
     /// In a worker process: what came with the request, then the rest asked to the master.
     Remote {
         buffered: Bytes,
-        conn: Arc<Mutex<Conn>>,
+        conn: SharedLink,
         more: bool,
     },
 }
@@ -153,7 +169,7 @@ impl RequestBody {
                     Some(chunk) => *buffered = chunk,
                     None => *self = Self::Empty,
                 },
-                Self::Remote { buffered, conn, more } => match next_remote_chunk(&mut conn.lock()) {
+                Self::Remote { buffered, conn, more } => match conn.lock().read_body() {
                     Some(chunk) if !chunk.is_empty() => *buffered = chunk,
                     _ => *more = false,
                 },
@@ -161,19 +177,6 @@ impl RequestBody {
         }
 
         read
-    }
-}
-
-fn next_remote_chunk(conn: &mut Conn) -> Option<Bytes> {
-    // The response ended: what PHP did not read is dropped.
-    if !conn.request_open {
-        return None;
-    }
-
-    conn.send(ipc::READ_BODY, &[]).ok()?;
-    match conn.recv().ok()? {
-        (ipc::BODY, chunk) => Some(Bytes::from(chunk)),
-        _ => None,
     }
 }
 
@@ -213,7 +216,7 @@ enum Sink {
     },
     /// To the master, from a worker process.
     Remote {
-        conn: Arc<Mutex<Conn>>,
+        conn: SharedLink,
         started: bool,
         ended: bool,
     },
@@ -251,7 +254,7 @@ impl ResponseWriter {
         )
     }
 
-    pub fn remote(conn: Arc<Mutex<Conn>>, head_only: bool) -> Self {
+    pub fn remote(conn: SharedLink, head_only: bool) -> Self {
         Self::with_sink(
             Sink::Remote {
                 conn,
@@ -316,6 +319,13 @@ impl ResponseWriter {
             return;
         }
 
+        if let Sink::Remote { conn, .. } = &self.sink
+            && conn.lock().cancelled()
+        {
+            self.aborted = true;
+            return;
+        }
+
         if !self.is_started() {
             let head = self.head.take().unwrap_or_else(|| ResponseHead::status(StatusCode::OK));
             let first = self.buf.split().freeze();
@@ -331,7 +341,7 @@ impl ResponseWriter {
                 }
                 Sink::Remote { conn, started, .. } => {
                     *started = true;
-                    send_head(&mut conn.lock(), ipc::START, &head, &first)
+                    send_head(&mut *conn.lock(), ipc::START, &head, &first)
                 }
                 Sink::Log => true,
             };
@@ -373,8 +383,8 @@ impl ResponseWriter {
                 }
                 Sink::Remote { conn, ended, .. } => {
                     let mut conn = conn.lock();
-                    send_head(&mut conn, ipc::FULL, &head, &body);
-                    conn.request_open = false;
+                    send_head(&mut *conn, ipc::FULL, &head, &body);
+                    conn.end();
                     *ended = true;
                 }
                 Sink::Log => {}
@@ -390,7 +400,7 @@ impl ResponseWriter {
             Sink::Remote { conn, ended, .. } => {
                 let mut conn = conn.lock();
                 let _ = conn.send(ipc::END, &[]);
-                conn.request_open = false;
+                conn.end();
                 *ended = true;
             }
             Sink::Log => {}
@@ -398,7 +408,7 @@ impl ResponseWriter {
     }
 }
 
-fn send_head(conn: &mut Conn, tag: u8, head: &ResponseHead, body: &[u8]) -> bool {
+fn send_head(conn: &mut dyn Link, tag: u8, head: &ResponseHead, body: &[u8]) -> bool {
     let mut encoder = ipc::Encoder::default();
     ipc::encode_head(head, &mut encoder);
     conn.send(tag, &[&encoder.0, body]).is_ok()

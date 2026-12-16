@@ -120,11 +120,16 @@ fn is_zts() -> bool {
 
 /// The modes the PHP the binary was built with can run.
 fn modes() -> Vec<&'static str> {
+    let mut modes = process_modes();
     if is_zts() {
-        vec!["threads", "process"]
-    } else {
-        vec!["process"]
+        modes.insert(0, "threads");
     }
+    modes
+}
+
+/// The modes with worker processes.
+fn process_modes() -> Vec<&'static str> {
+    vec!["process"]
 }
 
 #[test]
@@ -401,7 +406,7 @@ fn requests_run_in_parallel() {
             "{mode}: {:?}",
             start.elapsed()
         );
-        if mode == "process" {
+        if mode != "threads" {
             let mut pids = results.iter().map(|(_, pid)| *pid).collect::<Vec<_>>();
             pids.sort_unstable();
             pids.dedup();
@@ -412,42 +417,46 @@ fn requests_run_in_parallel() {
 
 #[test]
 fn process_workers_are_recycled_without_losing_requests() {
-    let server = Server::start("process", &["--workers", "2", "--max-requests", "3"]);
-    let mut pids = Vec::new();
+    for mode in process_modes() {
+        let server = Server::start(mode, &["--workers", "2", "--max-requests", "3"]);
+        let mut pids = Vec::new();
 
-    for _ in 0..30 {
-        let response = server.get("/sleep.php?us=1000");
-        assert_eq!(response.status(), 200, "{}", server.log());
-        pids.push(response.text().unwrap().parse::<u32>().unwrap());
-    }
+        for _ in 0..30 {
+            let response = server.get("/sleep.php?us=1000");
+            assert_eq!(response.status(), 200, "{}", server.log());
+            pids.push(response.text().unwrap().parse::<u32>().unwrap());
+        }
 
-    let mut counts = std::collections::HashMap::new();
-    for pid in &pids {
-        *counts.entry(pid).or_insert(0) += 1;
+        let mut counts = std::collections::HashMap::new();
+        for pid in &pids {
+            *counts.entry(pid).or_insert(0) += 1;
+        }
+        assert!(counts.values().all(|&count| count <= 3), "{counts:?}");
+        assert!(counts.len() >= 10);
     }
-    assert!(counts.values().all(|&count| count <= 3), "{counts:?}");
-    assert!(counts.len() >= 10);
 }
 
 #[test]
 fn process_workers_are_replaced() {
-    let server = Server::start("process", &["--workers", "1"]);
-    let pid: u32 = server.get("/sleep.php?us=1").text().unwrap().parse().unwrap();
+    for mode in process_modes() {
+        let server = Server::start(mode, &["--workers", "1"]);
+        let pid: u32 = server.get("/sleep.php?us=1").text().unwrap().parse().unwrap();
 
-    Command::new("kill").args(["-KILL", &pid.to_string()]).status().unwrap();
-    std::thread::sleep(Duration::from_millis(1500));
+        Command::new("kill").args(["-KILL", &pid.to_string()]).status().unwrap();
+        std::thread::sleep(Duration::from_millis(1500));
 
-    let response = server.get("/sleep.php?us=1");
-    assert_eq!(response.status(), 200);
-    assert_ne!(response.text().unwrap().parse::<u32>().unwrap(), pid);
-    assert!(server.log().contains("exited with signal SIGKILL"));
+        let response = server.get("/sleep.php?us=1");
+        assert_eq!(response.status(), 200);
+        assert_ne!(response.text().unwrap().parse::<u32>().unwrap(), pid);
+        assert!(server.log().contains("exited with signal SIGKILL"));
 
-    // `SIGHUP` replaces every worker.
-    let before: u32 = server.get("/sleep.php?us=1").text().unwrap().parse().unwrap();
-    server.signal("HUP");
-    std::thread::sleep(Duration::from_millis(500));
-    let after: u32 = server.get("/sleep.php?us=1").text().unwrap().parse().unwrap();
-    assert_ne!(before, after);
+        // `SIGHUP` replaces every worker.
+        let before: u32 = server.get("/sleep.php?us=1").text().unwrap().parse().unwrap();
+        server.signal("HUP");
+        std::thread::sleep(Duration::from_millis(500));
+        let after: u32 = server.get("/sleep.php?us=1").text().unwrap().parse().unwrap();
+        assert_ne!(before, after);
+    }
 }
 
 #[test]
@@ -649,34 +658,44 @@ fn worker_mode_routing() {
 
 #[test]
 fn worker_processes_are_recycled() {
-    let mut args = worker_args("2");
-    args.extend(["--max-requests", "3"]);
-    let server = Server::start("process", &args);
-    let mut pids = std::collections::HashMap::new();
+    for mode in process_modes() {
+        let mut args = worker_args("2");
+        args.extend(["--max-requests", "3"]);
+        let server = Server::start(mode, &args);
+        let mut pids = std::collections::HashMap::new();
 
-    for _ in 0..20 {
-        let state = server.json("/state");
-        *pids.entry(state["pid"].as_u64().unwrap()).or_insert(0) += 1;
-        assert!(state["count"].as_u64().unwrap() <= 3);
+        for _ in 0..20 {
+            let state = server.json("/state");
+            *pids.entry(state["pid"].as_u64().unwrap()).or_insert(0) += 1;
+            assert!(state["count"].as_u64().unwrap() <= 3);
+        }
+
+        assert!(pids.values().all(|&count| count <= 3), "{pids:?}");
     }
-
-    assert!(pids.values().all(|&count| count <= 3), "{pids:?}");
 }
 
 /// Keep-alive clients, more than the workers, all sending slow requests: each one gets served.
-fn fairness(mode: &str, args: &[&str]) {
+/// `padding` bytes of headers make the requests large.
+fn fairness(mode: &str, args: &[&str], padding: usize) {
     let server = Server::start(mode, args);
     let deadline = Instant::now() + Duration::from_secs(2);
 
     let threads = (0..16)
         .map(|_| {
             let url = server.url("/sleep.php?us=100000");
+            let padding = "a".repeat(padding);
             std::thread::spawn(move || {
                 // One client: one keep-alive connection.
                 let client = client();
                 let mut served = 0;
                 while Instant::now() < deadline {
-                    if client.get(&url).timeout(deadline - Instant::now()).send().is_ok() {
+                    let request = client.get(&url).timeout(deadline - Instant::now());
+                    let request = if padding.is_empty() {
+                        request
+                    } else {
+                        request.header("x-padding", &padding)
+                    };
+                    if request.send().is_ok() {
                         served += 1;
                     }
                 }
@@ -699,7 +718,64 @@ fn fairness(mode: &str, args: &[&str]) {
 #[test]
 fn slow_requests_are_shared_between_clients() {
     for mode in modes() {
-        fairness(mode, &["--workers", "2"]);
-        fairness(mode, &["--workers", "2", "--worker", "../worker/worker.php"]);
+        fairness(mode, &["--workers", "2"], 0);
+        fairness(mode, &["--workers", "2", "--worker", "../worker/worker.php"], 0);
     }
+}
+
+#[test]
+fn process_queue_drops_the_requests_of_gone_clients() {
+    let server = Server::start("process", &["--workers", "1"]);
+    let mark = std::env::temp_dir().join(format!("hyperphp-mark-{}", std::process::id()));
+    let _ = std::fs::remove_file(&mark);
+
+    // The only worker is busy: the next request waits in the queue, and its client gives up.
+    let busy = {
+        let url = server.url("/sleep.php?us=800000");
+        std::thread::spawn(move || client().get(url).send().map(|r| r.status()))
+    };
+    std::thread::sleep(Duration::from_millis(100));
+    let gone = client()
+        .get(server.url(&format!("/mark.php?file={}", mark.display())))
+        .timeout(Duration::from_millis(200))
+        .send();
+    assert!(gone.is_err());
+
+    assert_eq!(busy.join().unwrap().unwrap(), 200);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!mark.exists(), "the request of a gone client ran");
+
+    // The worker serves the next requests.
+    assert_eq!(server.get("/sleep.php?us=1").status(), 200);
+}
+
+#[test]
+fn process_queue_takes_large_requests() {
+    let server = Server::start("process", &["--workers", "1", "--io-threads", "1"]);
+    // 40 requests of 64 KiB of headers: more than the shared memory of a request.
+    let padding = "a".repeat(64 * 1024);
+
+    let threads = (0..40)
+        .map(|_| {
+            let url = server.url("/sleep.php?us=1000");
+            let padding = padding.clone();
+            std::thread::spawn(move || {
+                client()
+                    .get(url)
+                    .header("x-padding", padding)
+                    .send()
+                    .map(|r| r.status())
+            })
+        })
+        .collect::<Vec<_>>();
+
+    for thread in threads {
+        assert_eq!(thread.join().unwrap().unwrap(), 200, "{}", server.log());
+    }
+}
+
+#[test]
+fn process_queue_with_large_requests_is_shared_between_clients() {
+    // 16 clients with 64 KiB of headers on 4 HTTP threads: more than the shared memory of a request.
+    fairness("process", &["--workers", "2", "--io-threads", "4"], 64 * 1024);
 }

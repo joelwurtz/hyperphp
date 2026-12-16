@@ -1,8 +1,8 @@
 //! Frames between the master and a worker process, over a unix socket: `[tag: u8][len: u32][len
 //! bytes]`.
 //!
-//! The master sends a request, then only answers the worker: the worker asks for the body as PHP
-//! reads it, and sends the response as PHP writes it. Neither side writes while the other one
+//! The master only answers the worker: the worker asks for the body as PHP reads it, and sends the
+//! response as PHP writes it. Neither side writes while the other one
 //! waits to write, so a full socket buffer cannot block both.
 
 use std::{
@@ -16,7 +16,7 @@ use http::{HeaderName, HeaderValue, StatusCode};
 
 use crate::php::request::{RequestInfo, ResponseHead, ServerVars};
 
-/// Master to worker: a request, its buffered body and whether more body follows.
+/// A request, its buffered body and whether more body follows.
 pub const REQUEST: u8 = 1;
 /// Master to worker: the next chunk of the body, empty at its end.
 pub const BODY: u8 = 2;
@@ -35,9 +35,6 @@ pub struct Conn {
     reader: BufReader<UnixStream>,
     writer: UnixStream,
     frame: Vec<u8>,
-    /// Worker side: between a request and the end of its response. The SAPI reads the rest of the
-    /// body after the response in worker mode: the master no longer serves it then.
-    pub request_open: bool,
 }
 
 impl Conn {
@@ -46,7 +43,6 @@ impl Conn {
             reader: BufReader::with_capacity(64 * 1024, stream.try_clone()?),
             writer: stream,
             frame: Vec::new(),
-            request_open: false,
         })
     }
 
@@ -182,18 +178,6 @@ impl<'a> Decoder<'a> {
     }
 }
 
-/// Writes a whole `REQUEST` frame into `out`, reused from one request to the next.
-pub fn frame_request(out: &mut Vec<u8>, info: &RequestInfo, vars: &ServerVars, body: &[u8], more_body: bool) {
-    out.clear();
-    out.push(REQUEST);
-    out.extend_from_slice(&[0; 4]);
-    let mut e = Encoder(std::mem::take(out));
-    encode_request(&mut e, info, vars, body, more_body);
-    *out = e.0;
-    let len = (out.len() - 5) as u32;
-    out[1..5].copy_from_slice(&len.to_le_bytes());
-}
-
 /// Writes a whole frame of `tag` with `payload` into `out`.
 pub fn frame(out: &mut Vec<u8>, tag: u8, payload: &[u8]) {
     out.clear();
@@ -229,7 +213,7 @@ pub async fn read_frame<R: tokio::io::AsyncRead + Unpin>(
     }
 }
 
-fn encode_request(e: &mut Encoder, info: &RequestInfo, vars: &ServerVars, body: &[u8], more_body: bool) {
+pub fn encode_request(e: &mut Encoder, info: &RequestInfo, vars: &ServerVars, body: &[u8], more_body: bool) {
     let (vars_buf, vars_entries) = vars.raw();
     e.0.reserve(512 + vars_buf.len() + body.len());
 
@@ -343,14 +327,9 @@ mod tests {
         vars.push(b"REQUEST_METHOD", b"POST");
         vars.push_header("x-a", b"");
 
-        let mut frame = Vec::new();
-        frame_request(&mut frame, &info, &vars, b"hello", true);
-        assert_eq!(frame[0], REQUEST);
-        assert_eq!(
-            u32::from_le_bytes(frame[1..5].try_into().unwrap()) as usize,
-            frame.len() - 5
-        );
-        let data = &frame[5..];
+        let mut encoder = Encoder::default();
+        encode_request(&mut encoder, &info, &vars, b"hello", true);
+        let data = &encoder.0;
         let (decoded, decoded_vars, body, more) = decode_request(data).unwrap();
 
         assert_eq!(decoded.method, info.method);

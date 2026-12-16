@@ -28,6 +28,8 @@ use crate::{
 };
 
 fn main() -> ExitCode {
+    raise_open_files_limit();
+
     let config = Config::parse();
 
     tracing_subscriber::fmt()
@@ -125,7 +127,7 @@ fn main() -> ExitCode {
         return ExitCode::from(u8::try_from(code).unwrap_or(1));
     }
 
-    let pool = match Pool::start(config.workers(), config.max_requests, config.queue_timeout) {
+    let pool = match Pool::start(config.workers(), config.io_threads(), config.queue_timeout) {
         Ok(pool) => pool,
         Err(err) => {
             tracing::error!("cannot start the zygote process: {err}");
@@ -150,4 +152,23 @@ fn main() -> ExitCode {
     pool.stop(config.shutdown_timeout);
 
     ExitCode::from(u8::try_from(code).unwrap_or(1))
+}
+
+/// The worker processes have a socket with each HTTP thread: lift the soft limit of open files to
+/// the hard one, as Go does.
+fn raise_open_files_limit() {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid `rlimit`.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) } != 0 {
+        return;
+    }
+    // macOS refuses more than `OPEN_MAX` for an unlimited hard limit.
+    limit.rlim_cur = limit
+        .rlim_max
+        .min(if cfg!(target_os = "macos") { 10240 } else { 1 << 20 });
+    // SAFETY: as above.
+    unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) };
 }

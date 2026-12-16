@@ -3,8 +3,8 @@
 //!
 //! The master runs threads, and a process with threads cannot fork safely: it starts the zygote by
 //! running its own binary again (fork then exec), with `HYPERPHP_ZYGOTE_FD`. To get a worker, the
-//! master sends one end of a socket pair: the zygote forks, and the worker serves the requests
-//! of the master on it.
+//! master sends the descriptors the worker needs: the zygote forks, and the worker takes the
+//! requests with them.
 
 use std::{
     io::{self, IoSlice, IoSliceMut, Read, Write},
@@ -27,12 +27,10 @@ use nix::{
     },
     unistd::{ForkResult, Pid, fork},
 };
-use parking_lot::Mutex;
 
 use crate::{
     config::Config,
     instance,
-    ipc::Conn,
     php::{
         engine::Engine,
         worker::{self, Jobs, WorkerOptions},
@@ -87,15 +85,12 @@ impl Zygote {
         })
     }
 
-    /// Asks for a new worker process, returns the socket to it.
-    pub fn spawn_worker(&mut self) -> io::Result<UnixStream> {
-        let (ours, theirs) = UnixStream::pair()?;
-        let fds = [theirs.as_raw_fd()];
-
+    /// Asks for a new worker process, which gets `fds` and `params`.
+    pub fn spawn_worker(&mut self, params: &[u8], fds: &[RawFd]) -> io::Result<()> {
         sendmsg::<()>(
             self.socket.as_raw_fd(),
-            &[IoSlice::new(b"w")],
-            &[ControlMessage::ScmRights(&fds)],
+            &[IoSlice::new(params)],
+            &[ControlMessage::ScmRights(fds)],
             MsgFlags::empty(),
             None,
         )?;
@@ -104,7 +99,7 @@ impl Zygote {
         self.socket.read_exact(&mut pid)?;
         tracing::debug!("worker process {} started", u32::from_le_bytes(pid));
 
-        Ok(ours)
+        Ok(())
     }
 
     /// Stops the zygote once its workers stopped, waiting at most `timeout`.
@@ -175,8 +170,8 @@ pub fn run(config: &Config, root: &Path, fd: RawFd) -> ExitCode {
             continue;
         }
 
-        let worker = match receive_fd(&socket) {
-            Ok(Some(worker)) => worker,
+        let (message, fds) = match receive(&socket) {
+            Ok(Some(received)) => received,
             // The master is gone, or replaced this zygote.
             Ok(None) => break,
             Err(err) => {
@@ -191,26 +186,29 @@ pub fn run(config: &Config, root: &Path, fd: RawFd) -> ExitCode {
                 // SAFETY: closes the socket to the master in the child only, the parent keeps it.
                 unsafe { libc::close(socket.as_raw_fd()) };
 
-                let conn = match Conn::new(UnixStream::from(worker)) {
-                    Ok(conn) => conn,
-                    // SAFETY: ends the child without the destructors of the zygote.
-                    Err(_) => unsafe { libc::_exit(1) },
+                let jobs = match worker_jobs(config, &message, fds) {
+                    Ok(jobs) => jobs,
+                    Err(err) => {
+                        tracing::error!("cannot start a worker process: {err}");
+                        // SAFETY: ends the child without the destructors of the zygote.
+                        unsafe { libc::_exit(1) }
+                    }
                 };
-                worker::work(&Jobs::Remote(Arc::new(Mutex::new(conn))), &options);
+                worker::work(&jobs, &options);
+                drop(jobs);
                 engine.shutdown_worker_process();
 
                 // SAFETY: ends the child without the destructors of the zygote.
                 unsafe { libc::_exit(0) }
             }
             Ok(ForkResult::Parent { child }) => {
-                drop(worker);
+                drop(fds);
                 if (&socket).write_all(&(child.as_raw() as u32).to_le_bytes()).is_err() {
                     break;
                 }
             }
             Err(err) => {
                 tracing::error!("cannot fork a worker process: {err}");
-                drop(worker);
                 break;
             }
         }
@@ -223,11 +221,20 @@ pub fn run(config: &Config, root: &Path, fd: RawFd) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// A socket from the master, `None` at the end of the stream.
-fn receive_fd(socket: &UnixStream) -> io::Result<Option<OwnedFd>> {
-    let mut byte = [0; 1];
-    let mut iov = [IoSliceMut::new(&mut byte)];
-    let mut space = nix::cmsg_space!([RawFd; 1]);
+/// Where the worker process takes its requests, from the message of the master.
+fn worker_jobs(config: &Config, message: &[u8], fds: Vec<OwnedFd>) -> io::Result<Jobs> {
+    Ok(Jobs::Remote(Arc::new(crate::process::WorkerJobs::new(
+        message,
+        fds,
+        config.max_requests,
+    )?)))
+}
+
+/// A message of the master and its descriptors, `None` at the end of the stream.
+fn receive(socket: &UnixStream) -> io::Result<Option<(Vec<u8>, Vec<OwnedFd>)>> {
+    let mut data = [0; 64];
+    let mut iov = [IoSliceMut::new(&mut data)];
+    let mut space = nix::cmsg_space!([RawFd; 250]);
     let message = recvmsg::<()>(
         socket.as_raw_fd(),
         &mut iov,
@@ -238,17 +245,17 @@ fn receive_fd(socket: &UnixStream) -> io::Result<Option<OwnedFd>> {
     if message.bytes == 0 {
         return Ok(None);
     }
+    let len = message.bytes;
 
+    let mut fds = Vec::new();
     for cmsg in message.cmsgs()? {
-        if let ControlMessageOwned::ScmRights(fds) = cmsg
-            && let Some(&fd) = fds.first()
-        {
-            // SAFETY: the kernel gave this descriptor to this process.
-            return Ok(Some(unsafe { OwnedFd::from_raw_fd(fd) }));
+        if let ControlMessageOwned::ScmRights(received) = cmsg {
+            // SAFETY: the kernel gave these descriptors to this process.
+            fds.extend(received.into_iter().map(|fd| unsafe { OwnedFd::from_raw_fd(fd) }));
         }
     }
 
-    Err(io::Error::other("a message without a socket"))
+    Ok(Some((data[..len].to_vec(), fds)))
 }
 
 /// Collects the workers that exited, all of them with `wait`.

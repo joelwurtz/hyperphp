@@ -55,6 +55,10 @@ FrankenPHP runs the PHP of its static build.
 16 cores (12 for the server), PHP 8.5.13 (FrankenPHP 1.14.1: PHP 8.6.0), opcache on, JIT off, no
 preload, 16 workers. Requests per second, p99 latency in brackets.
 
+The `hyperphp process` columns of the Symfony and Micro tables are those of an earlier design of `process`
+mode (one queue in the master, a socket per worker): see [the queue of `process`
+mode](#the-queue-of-process-mode) for the current one.
+
 ### Symfony
 
 | Route, concurrency | nginx + FPM | FrankenPHP | FrankenPHP worker | hyperphp threads | hyperphp process | hyperphp threads worker | hyperphp process worker |
@@ -98,3 +102,19 @@ threads worker only:
 `sleep.php` checks that every client gets served: 16 workers serve at most 1 600 requests of
 10 ms per second, so 256 clients wait 256 / 1 600 = 160 ms (Little's law). Every server is at
 162 ms (p50).
+
+### The queue of `process` mode
+
+The current `process` mode (16 workers, 4 HTTP threads), against two other designs measured the
+same day: the earlier one (one queue in the master, a socket per worker) and a queue on a Linux
+`SOCK_SEQPACKET` socket that every worker reads, with a reply socket per HTTP thread.
+
+| Route, concurrency | current | `SOCK_SEQPACKET` | earlier | current, worker | `SOCK_SEQPACKET`, worker | earlier, worker |
+|---|---|---|---|---|---|---|
+| `hello.php`, 16 | 140 815 | 136 442 | 113 537 | 170 964 | 162 025 | 137 092 |
+| `hello.php`, 128 | 210 311 | 186 378 | 153 968 | 222 067 | 200 117 | 179 044 |
+| `json.php`, 128 | 76 450 | 71 861 | 63 913 | 83 849 | 79 184 | 72 699 |
+| `sleep.php` (10 ms), 256, p99 | 162 ms | 162 ms | 217 ms | 163 ms | 162 ms | 213 ms |
+| Symfony `/hello`, 128 | 18 192 | 18 289 | 17 125 | 69 755 | 65 200 | 58 166 |
+| Symfony `/api/products`, 128 | 16 286 | 16 407 | 15 295 | 49 098 | 47 574 | 42 490 |
+| Symfony `/products` (Twig), 128 | 8 034 | 7 992 | 7 864 | 14 520 | 14 746 | 13 868 |

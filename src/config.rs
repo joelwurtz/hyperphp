@@ -29,16 +29,17 @@ pub struct Config {
     #[arg(long, value_enum, default_value_t = Mode::Auto)]
     pub mode: Mode,
 
-    /// PHP workers: threads in `threads` mode, processes in `process` mode. Defaults to twice the
+    /// PHP workers: threads in `threads` mode, processes otherwise. Defaults to twice the
     /// number of CPUs.
     #[arg(short, long)]
     pub workers: Option<usize>,
 
-    /// Threads serving the HTTP connections, `threads` mode only. Defaults to the number of CPUs.
+    /// Threads serving the HTTP connections. Defaults to the number of CPUs.
     #[arg(long)]
     pub io_threads: Option<usize>,
 
-    /// Requests a PHP worker serves before it is replaced, `process` mode only (0: never).
+    /// Requests a PHP worker serves before it is replaced, `process` mode only (0:
+    /// never).
     #[arg(long, default_value_t = 0)]
     pub max_requests: u64,
 
