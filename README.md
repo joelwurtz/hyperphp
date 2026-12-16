@@ -39,16 +39,19 @@ accept thread ──round robin──> HTTP threads (one tokio current-thread ru
 ### `process`
 
 ```
-HTTP threads and queue, as in `threads` mode          (master, no PHP)
-                                   ▼
-                       one proxy thread per worker ──unix socket──> worker process
-                                                                        ▲ fork
-                                                     zygote: PHP started once (MINIT, opcache)
+HTTP threads, as in `threads` mode                     (master, no PHP)
+      │ a free worker? run the request on it, from this thread
+      │ none? queue the request, first in first out
+      ▼
+worker process ◀──unix socket──▶ the task that drives it: when done, it sends the next
+      ▲ fork                      request of the queue at once, on the same thread
+zygote: PHP started once (MINIT, opcache)
 ```
 
-- The master serves HTTP with the threads and the queue of `threads` mode: a request goes to the
-  first free worker, whatever its connection. A slow script does not hold the clients of the
-  connections its worker took, as it would if each worker accepted its own connections.
+- The requests wait for a worker in one queue, in the order they came, whatever their
+  connection: a slow script does not hold the other clients.
+- When a worker is done, the task that drives it takes the next request of the queue and sends it
+  at once, on the same thread and socket. A worker only gets free when the queue is empty.
 - The zygote starts PHP once and forks the workers, as the php-fpm master does: they share the
   opcache memory. The master runs threads, so it starts the zygote by running its own binary
   again.

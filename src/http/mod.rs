@@ -35,10 +35,18 @@ pub struct ConnInfo {
     pub tls: bool,
 }
 
+/// Where the PHP requests go.
+pub enum Dispatch {
+    /// The queue of the PHP threads of this process (`threads` mode).
+    Local(flume::Sender<Job>),
+    /// The worker processes (`process` mode).
+    Remote(std::sync::Arc<crate::process::Pool>),
+}
+
 pub struct App {
     pub resolver: Resolver,
     pub document_root: String,
-    pub jobs: flume::Sender<Job>,
+    pub dispatch: Dispatch,
     /// The worker script, filename and URL path, in worker mode.
     pub worker: Option<(std::path::PathBuf, String)>,
     pub queue_timeout: Duration,
@@ -98,12 +106,17 @@ impl App {
             respond,
         };
 
-        match tokio::time::timeout(self.queue_timeout, self.jobs.send_async(job)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => return status(StatusCode::SERVICE_UNAVAILABLE),
-            Err(_) => {
-                tracing::warn!("no PHP worker free after {:?}", self.queue_timeout);
-                return status(StatusCode::SERVICE_UNAVAILABLE);
+        match &self.dispatch {
+            Dispatch::Local(jobs) => match tokio::time::timeout(self.queue_timeout, jobs.send_async(job)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => return status(StatusCode::SERVICE_UNAVAILABLE),
+                Err(_) => {
+                    tracing::warn!("no PHP worker free after {:?}", self.queue_timeout);
+                    return status(StatusCode::SERVICE_UNAVAILABLE);
+                }
+            },
+            Dispatch::Remote(pool) => {
+                pool.submit(job);
             }
         }
 

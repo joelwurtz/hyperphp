@@ -50,10 +50,6 @@ impl Conn {
         })
     }
 
-    pub fn stream(&self) -> &UnixStream {
-        &self.writer
-    }
-
     pub fn send(&mut self, tag: u8, parts: &[&[u8]]) -> io::Result<()> {
         let len: usize = parts.iter().map(|p| p.len()).sum();
         let len = u32::try_from(len).map_err(|_| io::Error::other("frame too large"))?;
@@ -186,9 +182,56 @@ impl<'a> Decoder<'a> {
     }
 }
 
-pub fn encode_request(info: &RequestInfo, vars: &ServerVars, body: &[u8], more_body: bool) -> Vec<u8> {
+/// Writes a whole `REQUEST` frame into `out`, reused from one request to the next.
+pub fn frame_request(out: &mut Vec<u8>, info: &RequestInfo, vars: &ServerVars, body: &[u8], more_body: bool) {
+    out.clear();
+    out.push(REQUEST);
+    out.extend_from_slice(&[0; 4]);
+    let mut e = Encoder(std::mem::take(out));
+    encode_request(&mut e, info, vars, body, more_body);
+    *out = e.0;
+    let len = (out.len() - 5) as u32;
+    out[1..5].copy_from_slice(&len.to_le_bytes());
+}
+
+/// Writes a whole frame of `tag` with `payload` into `out`.
+pub fn frame(out: &mut Vec<u8>, tag: u8, payload: &[u8]) {
+    out.clear();
+    out.push(tag);
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(payload);
+}
+
+/// The next frame of `io`, from `buf`, which keeps what follows it.
+pub async fn read_frame<R: tokio::io::AsyncRead + Unpin>(
+    io: &mut R,
+    buf: &mut bytes::BytesMut,
+) -> io::Result<(u8, Bytes)> {
+    use bytes::Buf;
+    use tokio::io::AsyncReadExt;
+
+    loop {
+        if buf.len() >= 5 {
+            let len = u32::from_le_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
+            if buf.len() >= 5 + len {
+                let tag = buf[0];
+                buf.advance(5);
+                return Ok((tag, buf.split_to(len).freeze()));
+            }
+            buf.reserve(5 + len - buf.len());
+        } else {
+            buf.reserve(16 * 1024);
+        }
+
+        if io.read_buf(buf).await? == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+    }
+}
+
+fn encode_request(e: &mut Encoder, info: &RequestInfo, vars: &ServerVars, body: &[u8], more_body: bool) {
     let (vars_buf, vars_entries) = vars.raw();
-    let mut e = Encoder(Vec::with_capacity(512 + vars_buf.len() + body.len()));
+    e.0.reserve(512 + vars_buf.len() + body.len());
 
     e.bytes(info.method.as_bytes());
     e.bytes(info.request_uri.as_bytes());
@@ -212,8 +255,6 @@ pub fn encode_request(info: &RequestInfo, vars: &ServerVars, body: &[u8], more_b
 
     e.u8(u8::from(more_body));
     e.0.extend_from_slice(body);
-
-    e.0
 }
 
 /// The request, its server variables, the buffered body and whether more body follows.
@@ -262,8 +303,8 @@ pub fn encode_head(head: &ResponseHead, e: &mut Encoder) {
     }
 }
 
-/// The head, and the body bytes that follow it.
-pub fn decode_head(data: &[u8]) -> io::Result<(ResponseHead, &[u8])> {
+/// The head, and where the body bytes that follow it start.
+pub fn decode_head(data: &[u8]) -> io::Result<(ResponseHead, usize)> {
     let mut d = Decoder::new(data);
     let status = StatusCode::from_u16(d.u16()?).map_err(|_| invalid())?;
     let count = d.u32()? as usize;
@@ -275,7 +316,8 @@ pub fn decode_head(data: &[u8]) -> io::Result<(ResponseHead, &[u8])> {
         headers.push((name, value));
     }
 
-    Ok((ResponseHead { status, headers }, d.rest()))
+    let offset = data.len() - d.rest().len();
+    Ok((ResponseHead { status, headers }, offset))
 }
 
 #[cfg(test)]
@@ -301,8 +343,15 @@ mod tests {
         vars.push(b"REQUEST_METHOD", b"POST");
         vars.push_header("x-a", b"");
 
-        let data = encode_request(&info, &vars, b"hello", true);
-        let (decoded, decoded_vars, body, more) = decode_request(&data).unwrap();
+        let mut frame = Vec::new();
+        frame_request(&mut frame, &info, &vars, b"hello", true);
+        assert_eq!(frame[0], REQUEST);
+        assert_eq!(
+            u32::from_le_bytes(frame[1..5].try_into().unwrap()) as usize,
+            frame.len() - 5
+        );
+        let data = &frame[5..];
+        let (decoded, decoded_vars, body, more) = decode_request(data).unwrap();
 
         assert_eq!(decoded.method, info.method);
         assert_eq!(decoded.request_uri, info.request_uri);
@@ -335,10 +384,33 @@ mod tests {
         encode_head(&head, &mut e);
         e.0.extend_from_slice(b"body");
 
-        let (decoded, rest) = decode_head(&e.0).unwrap();
+        let (decoded, offset) = decode_head(&e.0).unwrap();
         assert_eq!(decoded.status, StatusCode::NOT_FOUND);
         assert_eq!(decoded.headers, head.headers);
-        assert_eq!(rest, b"body");
+        assert_eq!(&e.0[offset..], b"body");
+    }
+
+    #[tokio::test]
+    async fn async_frames() {
+        let (a, b) = UnixStream::pair().unwrap();
+        let mut a = Conn::new(a).unwrap();
+        b.set_nonblocking(true).unwrap();
+        let mut b = tokio::net::UnixStream::from_std(b).unwrap();
+        let mut buf = bytes::BytesMut::new();
+
+        let large = vec![7; 100_000];
+        a.send(CHUNK, &[&large]).unwrap();
+        a.send(END, &[]).unwrap();
+
+        let (tag, payload) = read_frame(&mut b, &mut buf).await.unwrap();
+        assert_eq!((tag, payload.len()), (CHUNK, 100_000));
+        assert_eq!(read_frame(&mut b, &mut buf).await.unwrap(), (END, Bytes::new()));
+
+        drop(a);
+        assert_eq!(
+            read_frame(&mut b, &mut buf).await.unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
     }
 
     #[test]

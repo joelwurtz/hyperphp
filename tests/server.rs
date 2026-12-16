@@ -687,10 +687,11 @@ fn fairness(mode: &str, args: &[&str]) {
 
     let served = threads.into_iter().map(|t| t.join().unwrap()).collect::<Vec<u32>>();
 
-    // 2 workers, 100 ms per request, 2 s: 40 requests for 16 clients.
+    // 2 workers, 100 ms per request, 2 s: 40 requests for 16 clients. Served in turn, a client
+    // waits at most 16 / 2 * 100 ms = 800 ms: each one gets at least 2.
     assert!(
-        served.iter().all(|&s| s >= 1),
-        "{mode}: some clients were never served: {served:?}"
+        served.iter().all(|&s| s >= 2),
+        "{mode}: some clients waited too long: {served:?}"
     );
     assert!(served.iter().sum::<u32>() >= 30, "{mode}: {served:?}");
 }

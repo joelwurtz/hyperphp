@@ -17,6 +17,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::{
     config::{Config, Mode},
+    http::Dispatch,
     instance::Backend,
     listener::Listener,
     php::{
@@ -98,9 +99,18 @@ fn main() -> ExitCode {
         let options = Arc::new(WorkerOptions {
             script: instance::worker_script(&config, &root),
         });
-        let workers = config.workers();
+        let (jobs, queue) = flume::bounded(config.queue_size);
+        let threads = match worker::spawn(config.workers(), &queue, &options) {
+            Ok(threads) => threads,
+            Err(err) => {
+                tracing::error!("cannot start the PHP threads: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        drop(queue);
         let backend = Backend {
-            start: Box::new(move |queue| worker::spawn(workers, &queue, &options)),
+            dispatch: Dispatch::Local(jobs),
+            threads,
             reload: Box::new(|| tracing::warn!("`SIGHUP` only reloads the worker processes of `process` mode")),
         };
 
@@ -115,7 +125,7 @@ fn main() -> ExitCode {
         return ExitCode::from(u8::try_from(code).unwrap_or(1));
     }
 
-    let pool = match Pool::start(config.max_requests) {
+    let pool = match Pool::start(config.workers(), config.max_requests, config.queue_timeout) {
         Ok(pool) => pool,
         Err(err) => {
             tracing::error!("cannot start the zygote process: {err}");
@@ -128,7 +138,14 @@ fn main() -> ExitCode {
         config.workers(),
         config.io_threads()
     );
-    let backend = pool.backend(config.workers());
+    let backend = Backend {
+        dispatch: Dispatch::Remote(pool.clone()),
+        threads: Vec::new(),
+        reload: Box::new({
+            let pool = pool.clone();
+            move || pool.reload()
+        }),
+    };
     let code = instance::run(&config, &root, &listeners, config.io_threads(), &waited, backend);
     pool.stop(config.shutdown_timeout);
 
