@@ -3,7 +3,10 @@
 
 use std::time::Duration;
 
-use nix::sys::signal::{SigSet, SigmaskHow, Signal, pthread_sigmask};
+use nix::sys::{
+    signal::{SigSet, SigmaskHow, Signal, pthread_sigmask},
+    time::TimeSpec,
+};
 
 /// Stop gracefully.
 pub const STOP: [Signal; 3] = [Signal::SIGINT, Signal::SIGTERM, Signal::SIGQUIT];
@@ -25,13 +28,10 @@ fn set(signals: &[Signal]) -> SigSet {
 
 /// Waits for one of the blocked signals of `set`, at most `timeout`.
 pub fn wait(set: &SigSet, timeout: Duration) -> Option<Signal> {
-    let timeout = libc::timespec {
-        tv_sec: timeout.as_secs() as libc::time_t,
-        tv_nsec: libc::c_long::from(timeout.subsec_nanos()),
-    };
+    let timeout = TimeSpec::from_duration(timeout);
 
     // SAFETY: `set` and `timeout` are valid for the call, the signal info is not asked for.
-    let signal = unsafe { libc::sigtimedwait(set.as_ref(), std::ptr::null_mut(), &raw const timeout) };
+    let signal = unsafe { libc::sigtimedwait(set.as_ref(), std::ptr::null_mut(), timeout.as_ref()) };
 
     if signal < 0 {
         return None;

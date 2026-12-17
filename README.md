@@ -180,6 +180,38 @@ The `static-php` feature builds php-src and links it into the binary instead
 cargo build --release --features static-php
 ```
 
+### Static binary
+
+`build-static.sh` builds a hyperphp that loads no library at all, for any Linux of the same
+architecture: `dist/hyperphp-linux-<arch>`. [static-php-cli](https://static-php.dev) (spc, downloaded
+in `target/spc`) builds PHP as a static embed library against musl, with its extensions and their
+libraries, then hyperphp links it into a `<arch>-unknown-linux-musl` binary:
+
+```sh
+./build-static.sh
+PHP_EXTENSIONS=ctype,mbstring,pdo_mysql PHP_VERSION=8.4 PHP_ZTS=1 ./build-static.sh
+./build-static.sh test   # the tests, on the same PHP
+```
+
+- `PHP_EXTENSIONS` lists the extensions (see the script for the default), `PHP_VERSION` the
+  version of PHP. `PHP_ZTS=1` builds a thread safe PHP, for `threads` mode:
+  `dist/hyperphp-zts-linux-<arch>`.
+- Zig, which spc uses to build PHP, links the binary as well: with its musl, and its libc++ for
+  the C++ of ICU (`intl`).
+- spc downloads most sources through the GitHub API, which allows 60 requests an hour without a
+  token: set `GITHUB_TOKEN`.
+- The extensions are built in: such a binary cannot load a shared extension (`extension=`, `dl()`,
+  FFI).
+- [mimalloc](https://github.com/microsoft/mimalloc) replaces the allocator of musl, for PHP and
+  for the server: with the one of musl, the server answers half the requests.
+- PHP looks for its php.ini in `/usr/local/etc/php`, as the official Docker images of PHP.
+- musl resolves names from `/etc/hosts` and `/etc/resolv.conf` only: no NSS.
+- With the default extensions, the binary weighs about 75 MB, most of it the data of ICU.
+
+Any PHP built with `--enable-embed=static` links the same way: without a `libphp.so` next to
+`php-config`, hyperphp links `libphp.a`, and the libraries of `HYPERPHP_PHP_LIBS` (linker
+arguments: `-L`, `-l`, paths of `.a` files), or by default those of `php-config --libs`.
+
 ## Use as a library
 
 | Crate | What it does |

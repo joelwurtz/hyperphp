@@ -91,6 +91,14 @@ Breaking one of these does not always fail a test at once. Keep them in mind for
 - ext-php-rs runs with its `sapi` feature, which links no PHP. `hyperphp-sapi/build.rs` links the
   `libphp` of `php-config`. With `static-php`, `hyperphp/build.rs` builds php-src and links it
   instead: `PhpBinaryBuild` only works in the build script of a binary.
+- `build-static.sh` builds the static binary with static-php-cli (`target/spc`, one
+  `target/static-{nts,zts}` each). spc builds PHP with Zig, against its own musl, and gives the
+  libraries of the extensions (`spc spc-config --libs`), passed in `HYPERPHP_PHP_LIBS`. Zig links
+  the binary too (`CARGO_TARGET_<TRIPLE>_LINKER`, `-C link-self-contained=no`): the musl of Rust
+  and the `libstdc++` of the system do not match its objects. mimalloc must come before the libc
+  in the link (`MIMALLOC_VERBOSE=1` prints its start). `./build-static.sh test` (and `PHP_ZTS=1`)
+  runs the tests on it. spc writes its cache and its logs in its current directory: run it in
+  `target/spc`.
 - The ext-php-rs build bakes in the PHP it found. After a switch to another PHP at the same
   target directory, run `cargo clean -p ext-php-rs`.
 - Zend symbols that ext-php-rs does not bind go in `EXT_PHP_RS_ALLOWED_BINDINGS`
