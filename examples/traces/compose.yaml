@@ -1,0 +1,92 @@
+# hyperphp serving the Symfony application of the benchmarks, with its traces and logs in Owlee.
+# See README.md: ./start.sh, then create the telemetry source in Owlee.
+#
+# Every service is on the network of the host: the Symfony application reads its database on
+# 127.0.0.1:18306, as in the benchmarks.
+
+services:
+  db:
+    image: mariadb:11.8
+    network_mode: host
+    command: ["--port=18306", "--bind-address=127.0.0.1"]
+    environment:
+      MARIADB_ROOT_PASSWORD: root
+      MARIADB_DATABASE: app
+      MARIADB_USER: app
+      MARIADB_PASSWORD: app
+    volumes:
+      - db:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 2s
+      retries: 30
+
+  # Creates the schema and 10 000 products, then warms the cache of Symfony.
+  seed:
+    build:
+      dockerfile_inline: |
+        FROM php:8.5-cli
+        RUN docker-php-ext-install pdo_mysql
+    network_mode: host
+    user: "${UID:-1000}:${GID:-1000}"
+    working_dir: /app
+    volumes:
+      - ../../bench/symfony:/app
+    command: ["sh", "-c", "php bin/console app:seed && php bin/console cache:warmup"]
+    environment:
+      APP_ENV: prod
+    depends_on:
+      db:
+        condition: service_healthy
+
+  hyperphp:
+    image: alpine:3.22
+    network_mode: host
+    user: "${UID:-1000}:${GID:-1000}"
+    working_dir: /app
+    volumes:
+      - ../../bench/symfony:/app
+      - ../../dist/hyperphp-linux-x86_64:/usr/local/bin/hyperphp:ro
+    command:
+      - hyperphp
+      - --listen=127.0.0.1:8000
+      - --worker=hyperphp.php
+      - --trace
+      - --export-logs
+      - -d
+      - opcache.enable=1
+      - public
+    environment:
+      APP_ENV: prod
+      # The logger of Symfony, without Monolog, logs from `info` on (`error` by default).
+      SHELL_VERBOSITY: "2"
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://127.0.0.1:8080/otlp
+      OTEL_EXPORTER_OTLP_HEADERS: Authorization=Bearer ${OWLEE_TOKEN:-}
+      OTEL_SERVICE_NAME: symfony
+      OTEL_RESOURCE_ATTRIBUTES: deployment.environment.name=demo
+    depends_on:
+      seed:
+        condition: service_completed_successfully
+      owlee:
+        condition: service_started
+
+  owlee:
+    image: ghcr.io/coollabsio/owlee:0.1.0
+    stop_grace_period: 30s
+    ports: ["127.0.0.1:8080:8080"]
+    environment:
+      OWLEE_ENV: production
+      OWLEE_BIND: 0.0.0.0
+      OWLEE_PORT: 8080
+      OWLEE_APP_KEY: ${OWLEE_APP_KEY:?start.sh writes it in .env}
+      OWLEE_PUBLIC_ORIGIN: http://localhost:8080
+      # No proxy in front of it.
+      OWLEE_PROXY_HOPS: 0
+      # A load test sends more than the default million spans a day.
+      OWLEE_SPAN_DAILY_QUOTA: 100000000
+    volumes:
+      - owlee:/var/lib/owlee
+
+volumes:
+  db:
+  owlee:
