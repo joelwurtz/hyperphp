@@ -83,6 +83,10 @@ pub struct Config {
     #[arg(short = 'd', long = "define", value_name = "NAME=VALUE")]
     pub defines: Vec<String>,
 
+    /// Address serving the Prometheus metrics on `/metrics`: `host:port` or `unix:/path`.
+    #[arg(long, value_name = "ADDRESS")]
+    pub metrics_listen: Option<ListenAddr>,
+
     /// Time given to in flight requests on a graceful stop.
     #[arg(long, value_parser = parse_duration, default_value = "30s")]
     pub shutdown_timeout: Duration,

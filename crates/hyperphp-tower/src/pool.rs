@@ -8,13 +8,19 @@ use http::StatusCode;
 use hyperphp_sapi::{
     EngineConfig,
     request::Job,
-    worker::{WorkerOptions, WorkerScript},
+    worker::{PoolStats, WorkerOptions, WorkerScript},
 };
 
 /// The PHP workers of the process: threads or worker processes. Cloning it gives another handle
 /// to the same workers.
 #[derive(Clone)]
 pub struct Pool(Arc<Backend>);
+
+impl std::fmt::Debug for Pool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pool").field("mode", &self.mode()).finish()
+    }
+}
 
 enum Backend {
     #[cfg(feature = "threads")]
@@ -222,6 +228,16 @@ impl Pool {
             Backend::Threads(_) => tracing::warn!("only the worker processes reload"),
             #[cfg(feature = "process")]
             Backend::Process(pool) => pool.reload(),
+        }
+    }
+
+    /// The workers, the ones running a request, and the requests waiting for one.
+    pub fn stats(&self) -> PoolStats {
+        match &*self.0 {
+            #[cfg(feature = "threads")]
+            Backend::Threads(pool) => pool.stats(),
+            #[cfg(feature = "process")]
+            Backend::Process(pool) => pool.stats(),
         }
     }
 

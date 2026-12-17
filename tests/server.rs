@@ -607,6 +607,71 @@ fn php_ini() {
     assert_eq!(ini["precision"], "14");
 }
 
+/// The value of `name` (with its labels) in the metrics of `port`.
+fn metric(port: u16, name: &str) -> f64 {
+    let metrics = client()
+        .get(format!("http://127.0.0.1:{port}/metrics"))
+        .send()
+        .unwrap()
+        .text()
+        .unwrap();
+    metrics
+        .lines()
+        .find_map(|line| line.strip_prefix(name)?.strip_prefix(' ')?.parse().ok())
+        .unwrap_or_else(|| panic!("no {name} in\n{metrics}"))
+}
+
+#[test]
+fn prometheus_metrics() {
+    for mode in modes() {
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let address = format!("127.0.0.1:{port}");
+        let server = Server::start(mode, &["--workers", "1", "--metrics-listen", &address]);
+
+        for _ in 0..3 {
+            server.get("/sleep.php?us=1");
+        }
+        server.get("/status.php?code=404");
+        server.get("/static.txt");
+        assert_eq!(
+            metric(port, r#"hyperphp_php_requests_total{status="200"}"#),
+            3.0,
+            "{mode}"
+        );
+        assert_eq!(
+            metric(port, r#"hyperphp_php_requests_total{status="404"}"#),
+            1.0,
+            "{mode}"
+        );
+        assert_eq!(
+            metric(port, "hyperphp_php_request_duration_seconds_count"),
+            4.0,
+            "{mode}"
+        );
+        assert_eq!(metric(port, "hyperphp_workers"), 1.0, "{mode}");
+
+        // The only worker runs the first request, the second one waits for it.
+        let requests = ["/sleep.php?us=600000", "/sleep.php?us=1"].map(|path| {
+            let url = server.url(path);
+            let request = std::thread::spawn(move || client().get(url).send().unwrap().status());
+            std::thread::sleep(Duration::from_millis(150));
+            request
+        });
+        assert_eq!(metric(port, "hyperphp_workers_busy"), 1.0, "{mode}");
+        assert_eq!(metric(port, "hyperphp_queue_length"), 1.0, "{mode}");
+        assert_eq!(metric(port, "hyperphp_php_requests_in_flight"), 2.0, "{mode}");
+        let queued_before = metric(port, "hyperphp_php_queue_time_seconds_sum");
+        for request in requests {
+            assert_eq!(request.join().unwrap(), 200, "{mode}");
+        }
+
+        assert_eq!(metric(port, "hyperphp_php_requests_in_flight"), 0.0, "{mode}");
+        assert_eq!(metric(port, "hyperphp_workers_busy"), 0.0, "{mode}");
+        let waited = metric(port, "hyperphp_php_queue_time_seconds_sum") - queued_before;
+        assert!((0.3..2.0).contains(&waited), "{mode}: waited {waited} s");
+    }
+}
+
 fn worker_args(workers: &'static str) -> Vec<&'static str> {
     vec!["--workers", workers, "--worker", "../worker/worker.php"]
 }

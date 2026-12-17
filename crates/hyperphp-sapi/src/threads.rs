@@ -1,7 +1,14 @@
 //! PHP threads in this process, taking the requests from one bounded queue. Needs a thread safe
 //! (ZTS) PHP.
 
-use std::{sync::Arc, thread::JoinHandle};
+use std::{
+    cell::Cell,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread::JoinHandle,
+};
 
 use ext_php_rs::sapi::PhpThreadGuard;
 use parking_lot::Mutex;
@@ -9,12 +16,15 @@ use parking_lot::Mutex;
 use crate::{
     engine::{Engine, EngineConfig, EngineError},
     request::Job,
-    worker::{self, JobSource, WorkerOptions},
+    sapi::Context,
+    worker::{self, JobSource, PoolStats, WorkerOptions},
 };
 
 /// PHP threads, started with their engine.
 pub struct ThreadPool {
     jobs: Mutex<Option<flume::Sender<Job>>>,
+    queue: Arc<Queue>,
+    workers: usize,
     threads: Mutex<Vec<JoinHandle<()>>>,
     engine: Mutex<Option<Engine>>,
 }
@@ -30,12 +40,16 @@ impl ThreadPool {
     ) -> Result<Self, EngineError> {
         let engine = Engine::start(engine)?;
         let (jobs, queue) = flume::bounded::<Job>(queue_size.max(1));
-        let queue: Arc<dyn JobSource> = Arc::new(queue);
+        let queue = Arc::new(Queue {
+            jobs: queue,
+            busy: AtomicUsize::new(0),
+        });
         let options = Arc::new(options);
+        let workers = workers.max(1);
 
-        let threads = (0..workers.max(1))
+        let threads = (0..workers)
             .map(|id| {
-                let queue = queue.clone();
+                let queue: Arc<dyn JobSource> = queue.clone();
                 let options = options.clone();
 
                 std::thread::Builder::new().name(format!("php-{id}")).spawn(move || {
@@ -56,6 +70,8 @@ impl ThreadPool {
 
         Ok(Self {
             jobs: Mutex::new(Some(jobs)),
+            queue,
+            workers,
             threads: Mutex::new(threads),
             engine: Mutex::new(Some(engine)),
         })
@@ -64,6 +80,14 @@ impl ThreadPool {
     /// The queue of the PHP threads, `None` once the pool stopped.
     pub fn sender(&self) -> Option<flume::Sender<Job>> {
         self.jobs.lock().clone()
+    }
+
+    pub fn stats(&self) -> PoolStats {
+        PoolStats {
+            workers: self.workers,
+            busy: self.queue.busy.load(Ordering::Relaxed),
+            queued: self.queue.jobs.len(),
+        }
     }
 
     /// Stops the PHP threads once the queue is empty, then PHP. The senders taken with
@@ -76,5 +100,32 @@ impl ThreadPool {
         if let Some(engine) = self.engine.lock().take() {
             engine.shutdown();
         }
+    }
+}
+
+/// The queue of the PHP threads, which counts the threads that run a request.
+struct Queue {
+    jobs: flume::Receiver<Job>,
+    busy: AtomicUsize,
+}
+
+thread_local! {
+    /// This PHP thread took a request and did not ask for the next one yet.
+    static BUSY: Cell<bool> = const { Cell::new(false) };
+}
+
+impl JobSource for Queue {
+    fn recv(&self) -> Option<Box<Context>> {
+        if BUSY.replace(false) {
+            self.busy.fetch_sub(1, Ordering::Relaxed);
+        }
+        let context = JobSource::recv(&self.jobs)?;
+        BUSY.set(true);
+        self.busy.fetch_add(1, Ordering::Relaxed);
+        Some(context)
+    }
+
+    fn closed(&self) -> bool {
+        JobSource::closed(&self.jobs)
     }
 }

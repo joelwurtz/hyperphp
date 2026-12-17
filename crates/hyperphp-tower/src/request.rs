@@ -10,7 +10,7 @@ use http::{HeaderMap, Method, Response, StatusCode, Version, header, request::Pa
 use http_body::Body;
 use http_body_util::BodyExt;
 use hyperphp_sapi::request::{
-    BodyIncomplete, Job, RequestBody, RequestInfo, ResponseStart, ServerVars, respond_channel,
+    BodyIncomplete, Job, RequestBody, RequestInfo, ResponseStart, ServerVars, monotonic_ns, respond_channel,
 };
 
 use crate::{PhpScript, body::PhpBody};
@@ -43,6 +43,10 @@ pub(crate) fn job(
 }
 
 /// The HTTP response of what PHP answered.
+/// In the extensions of a response of PHP: how long its request waited for a worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueueTime(pub std::time::Duration);
+
 pub(crate) fn response(start: ResponseStart) -> Response<PhpBody> {
     let (head, body) = match start {
         ResponseStart::Full { head, body } => (head, PhpBody::full(body)),
@@ -51,6 +55,9 @@ pub(crate) fn response(start: ResponseStart) -> Response<PhpBody> {
 
     let mut response = Response::new(body);
     *response.status_mut() = head.status;
+    if let Some(queue_time) = head.queue_time {
+        response.extensions_mut().insert(QueueTime(queue_time));
+    }
     // HTTP/1.1 sends it in the status line, HTTP/2 has none.
     if let Some(reason) = head.reason
         && let Ok(reason) = hyper::ext::ReasonPhrase::try_from(reason)
@@ -251,6 +258,7 @@ fn request_info(parts: &Parts, script: &PhpScript) -> Option<RequestInfo> {
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_or(0.0, |d| d.as_secs_f64()),
         head_only: parts.method == Method::HEAD,
+        queued_at: monotonic_ns(),
     })
 }
 

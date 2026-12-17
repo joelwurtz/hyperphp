@@ -148,6 +148,7 @@ extern "C" fn send_headers(headers: *mut sapi_headers_struct) -> c_int {
         reason: unsafe { headers.http_status_line.as_ref() }
             .and_then(|_| reason_phrase(unsafe { CStr::from_ptr(headers.http_status_line) }.to_bytes(), status)),
         headers: Vec::with_capacity(8),
+        queue_time: None,
     };
 
     for header in headers.headers() {

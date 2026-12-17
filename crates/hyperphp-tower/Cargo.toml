@@ -12,6 +12,8 @@ default = ["process"]
 process = ["dep:hyperphp-process"]
 # PHP threads in this process: needs a thread safe (ZTS) PHP.
 threads = ["hyperphp-sapi/threads"]
+# Prometheus metrics of the PHP requests and of the pool (`metrics::PhpMetrics`).
+metrics = ["dep:prometheus-client"]
 
 [dependencies]
 hyperphp-sapi.workspace = true
@@ -25,6 +27,7 @@ http-body-util.workspace = true
 # The reason phrase of the status line (`hyper::ext::ReasonPhrase`).
 hyper = { version = "1.13", features = ["http1"] }
 percent-encoding.workspace = true
+prometheus-client = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio.workspace = true
 tower-layer.workspace = true

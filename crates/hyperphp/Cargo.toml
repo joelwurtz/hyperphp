@@ -17,7 +17,7 @@ static-php = ["hyperphp-sapi/static-php", "dep:ext-php-rs-build"]
 
 [dependencies]
 hyperphp-sapi.workspace = true
-hyperphp-tower.workspace = true
+hyperphp-tower = { workspace = true, features = ["metrics"] }
 bytes.workspace = true
 clap.workspace = true
 http.workspace = true
@@ -27,6 +27,7 @@ hyper-util.workspace = true
 libc.workspace = true
 nix.workspace = true
 percent-encoding.workspace = true
+prometheus-client.workspace = true
 socket2.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true

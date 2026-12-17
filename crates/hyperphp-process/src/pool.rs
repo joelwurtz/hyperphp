@@ -39,7 +39,7 @@ use hyperphp_sapi::{
         BodyChunk, BodyIncomplete, Job, Link, RequestBody, ResponseHead, ResponseStart, ResponseWriter,
         STREAM_CHANNEL_SIZE, SharedLink, respond_status,
     },
-    worker::{JobSource, WorkerOptions},
+    worker::{JobSource, PoolStats, WorkerOptions},
 };
 use nix::{
     errno::Errno,
@@ -280,6 +280,7 @@ pub struct ProcessPool {
     /// The requests and the new sockets of the attached threads, until they attach.
     attachable: Mutex<Vec<(usize, mpsc::UnboundedReceiver<Job>, NewSockets)>>,
     slots: Slots,
+    workers: usize,
     /// The requests, `SLOT_SIZE` bytes per slot.
     requests: Shm,
     queue: RwLock<Arc<Queue>>,
@@ -346,6 +347,7 @@ impl ProcessPool {
             lanes,
             attachable: Mutex::new(attachable),
             slots: Slots::create(slots)?,
+            workers: config.workers.max(1),
             requests: Shm::create(slots * SLOT_SIZE)?,
             queue: RwLock::new(Arc::new(Queue::new(0)?)),
             jobs: RwLock::new(Some(Jobs {
@@ -383,9 +385,10 @@ impl ProcessPool {
         let zygote = Zygote::start(&pool.zygote)?;
         let monitor = {
             let pool = pool.clone();
-            std::thread::Builder::new()
-                .name("php-monitor".into())
-                .spawn(move || pool.run_monitor(zygote, &wake_read, config.workers.max(1)))?
+            std::thread::Builder::new().name("php-monitor".into()).spawn(move || {
+                let workers = pool.workers;
+                pool.run_monitor(zygote, &wake_read, workers)
+            })?
         };
         *pool.monitor.lock() = Some(monitor);
 
@@ -417,6 +420,16 @@ impl ProcessPool {
             all.attached.push(sender);
         }
         true
+    }
+
+    /// The requests a worker runs, and the ones that wait for a worker in the shared queue.
+    pub fn stats(&self) -> PoolStats {
+        let (queued, busy) = self.slots.states();
+        PoolStats {
+            workers: self.workers,
+            busy,
+            queued,
+        }
     }
 
     /// Queues `job`, from any thread. The response comes through `job.respond`.

@@ -4,7 +4,11 @@
 //! When the worker is in another process, the body and the response go through a [`Link`]
 //! instead of channels.
 
-use std::{ffi::CString, sync::Arc, time::Instant};
+use std::{
+    ffi::CString,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use bytes::{Bytes, BytesMut};
 use http::{HeaderName, HeaderValue, StatusCode};
@@ -81,6 +85,16 @@ pub struct RequestInfo {
     /// Seconds since the epoch.
     pub request_time: f64,
     pub head_only: bool,
+    /// When the request was queued for a worker, [`monotonic_ns`]: 0 when unknown.
+    pub queued_at: u64,
+}
+
+/// `CLOCK_MONOTONIC` in nanoseconds: the same clock in every process of the machine, so a worker
+/// process can tell how long a request waited for it.
+pub fn monotonic_ns() -> u64 {
+    nix::time::clock_gettime(nix::time::ClockId::CLOCK_MONOTONIC).map_or(0, |now| {
+        u64::try_from(now.tv_sec()).unwrap_or(0) * 1_000_000_000 + u64::try_from(now.tv_nsec()).unwrap_or(0)
+    })
 }
 
 /// The `$_SERVER` entries, built on the HTTP thread so the PHP worker only copies them.
@@ -228,6 +242,9 @@ pub struct ResponseHead {
     /// instead of the one of the code.
     pub reason: Option<Bytes>,
     pub headers: Vec<(HeaderName, HeaderValue)>,
+    /// How long the request waited in the queue before a worker took it: `None` for a response no
+    /// worker made.
+    pub queue_time: Option<Duration>,
 }
 
 impl ResponseHead {
@@ -236,6 +253,7 @@ impl ResponseHead {
             status,
             reason: None,
             headers: Vec::new(),
+            queue_time: None,
         }
     }
 }
@@ -279,6 +297,8 @@ pub struct ResponseWriter {
     /// The response ended early (`fastcgi_finish_request()`): the output of the rest of the script
     /// goes nowhere.
     discard: bool,
+    /// Given to the head, whichever sets it.
+    queue_time: Option<Duration>,
 }
 
 impl ResponseWriter {
@@ -290,6 +310,7 @@ impl ResponseWriter {
             head_only,
             aborted: false,
             discard: false,
+            queue_time: None,
         }
     }
 
@@ -339,6 +360,11 @@ impl ResponseWriter {
         self.head.is_some()
     }
 
+    /// A worker took the request after it waited `queue_time`.
+    pub fn set_queue_time(&mut self, queue_time: Duration) {
+        self.queue_time = Some(queue_time);
+    }
+
     pub fn set_head(&mut self, head: ResponseHead) {
         if !self.is_started() {
             self.head = Some(head);
@@ -386,7 +412,8 @@ impl ResponseWriter {
         }
 
         if !self.is_started() {
-            let head = self.head.take().unwrap_or_else(|| ResponseHead::status(StatusCode::OK));
+            let mut head = self.head.take().unwrap_or_else(|| ResponseHead::status(StatusCode::OK));
+            head.queue_time = self.queue_time;
             let first = self.buf.split().freeze();
 
             self.aborted = !match &mut self.sink {
@@ -435,10 +462,11 @@ impl ResponseWriter {
         }
 
         if !self.is_started() {
-            let head = self
+            let mut head = self
                 .head
                 .take()
                 .unwrap_or_else(|| ResponseHead::status(StatusCode::INTERNAL_SERVER_ERROR));
+            head.queue_time = self.queue_time;
             let body = self.buf.split().freeze();
 
             match &mut self.sink {

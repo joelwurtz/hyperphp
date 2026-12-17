@@ -38,6 +38,7 @@ tower-http = { version = "0.6", features = ["fs"] }
 tower-layer = "0.3"
 tower-service = "0.3"
 tracing = "0.1"
+prometheus-client = "0.26"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [profile.release]

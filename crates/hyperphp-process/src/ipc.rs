@@ -9,6 +9,7 @@ use std::{
     ffi::CString,
     io::{self, BufReader, Read, Write},
     os::unix::net::UnixStream,
+    time::Duration,
 };
 
 use bytes::Bytes;
@@ -98,6 +99,10 @@ impl Encoder {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
 
+    fn u64(&mut self, v: u64) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+
     fn f64(&mut self, v: f64) {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
@@ -156,6 +161,10 @@ impl<'a> Decoder<'a> {
 
     fn i64(&mut self) -> io::Result<i64> {
         Ok(i64::from_le_bytes(self.array()?))
+    }
+
+    fn u64(&mut self) -> io::Result<u64> {
+        Ok(u64::from_le_bytes(self.array()?))
     }
 
     fn f64(&mut self) -> io::Result<f64> {
@@ -234,6 +243,7 @@ pub fn encode_request(e: &mut Encoder, info: &RequestInfo, vars: &ServerVars, bo
     e.u32(info.proto_num as u32);
     e.f64(info.request_time);
     e.u8(u8::from(info.head_only));
+    e.u64(info.queued_at);
 
     e.bytes(vars_buf);
     e.u32(vars_entries.len() as u32);
@@ -263,6 +273,7 @@ pub fn decode_request(data: &[u8]) -> io::Result<(RequestInfo, ServerVars, Bytes
         proto_num: d.u32()? as i32,
         request_time: d.f64()?,
         head_only: d.u8()? != 0,
+        queued_at: d.u64()?,
     };
 
     let vars_buf = d.bytes()?.to_vec();
@@ -284,8 +295,14 @@ pub fn decode_request(data: &[u8]) -> io::Result<(RequestInfo, ServerVars, Bytes
     Ok((info, vars, body, more_body))
 }
 
+/// A head without a queue time.
+const NO_QUEUE_TIME: u64 = u64::MAX;
+
 pub fn encode_head(head: &ResponseHead, e: &mut Encoder) {
     e.u16(head.status.as_u16());
+    e.u64(head.queue_time.map_or(NO_QUEUE_TIME, |t| {
+        u64::try_from(t.as_nanos()).unwrap_or(NO_QUEUE_TIME - 1)
+    }));
     e.optional(head.reason.as_deref());
     e.u32(head.headers.len() as u32);
     for (name, value) in &head.headers {
@@ -298,6 +315,10 @@ pub fn encode_head(head: &ResponseHead, e: &mut Encoder) {
 pub fn decode_head(data: &[u8]) -> io::Result<(ResponseHead, usize)> {
     let mut d = Decoder::new(data);
     let status = StatusCode::from_u16(d.u16()?).map_err(|_| invalid())?;
+    let queue_time = match d.u64()? {
+        NO_QUEUE_TIME => None,
+        nanos => Some(Duration::from_nanos(nanos)),
+    };
     let reason = match d.u8()? {
         0 => None,
         _ => Some(Bytes::copy_from_slice(d.bytes()?)),
@@ -317,6 +338,7 @@ pub fn decode_head(data: &[u8]) -> io::Result<(ResponseHead, usize)> {
             status,
             reason,
             headers,
+            queue_time,
         },
         offset,
     ))
@@ -409,6 +431,7 @@ mod tests {
             proto_num: 1100,
             request_time: 12.5,
             head_only: false,
+            queued_at: 42,
         };
         let mut vars = ServerVars::default();
         vars.push(b"REQUEST_METHOD", b"POST");
@@ -430,6 +453,7 @@ mod tests {
         assert_eq!(decoded.proto_num, 1100);
         assert_eq!(decoded.request_time, 12.5);
         assert!(!decoded.head_only);
+        assert_eq!(decoded.queued_at, 42);
         assert_eq!(decoded_vars.iter().collect::<Vec<_>>(), vars.iter().collect::<Vec<_>>());
         assert_eq!(body, "hello");
         assert!(more);
@@ -446,6 +470,7 @@ mod tests {
                 (HeaderName::from_static("x-a"), HeaderValue::from_static("1")),
                 (HeaderName::from_static("x-a"), HeaderValue::from_static("2")),
             ],
+            queue_time: Some(Duration::from_micros(1500)),
         };
         let mut e = Encoder::default();
         encode_head(&head, &mut e);
@@ -455,7 +480,12 @@ mod tests {
         assert_eq!(decoded.status, StatusCode::NOT_FOUND);
         assert_eq!(decoded.reason, head.reason);
         assert_eq!(decoded.headers, head.headers);
+        assert_eq!(decoded.queue_time, head.queue_time);
         assert_eq!(&e.0[offset..], b"body");
+
+        let mut e = Encoder::default();
+        encode_head(&ResponseHead::status(StatusCode::OK), &mut e);
+        assert_eq!(decode_head(&e.0).unwrap().0.queue_time, None);
     }
 
     #[tokio::test]

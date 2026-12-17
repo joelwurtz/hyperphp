@@ -189,6 +189,19 @@ impl Slots {
         self.0.atomic(index * 8)
     }
 
+    /// `(queued, claimed)`: the requests waiting for a worker, and the ones a worker runs.
+    pub fn states(&self) -> (usize, usize) {
+        let (mut queued, mut claimed) = (0, 0);
+        for state in (0..self.0.len() / 8).filter_map(|index| self.get(index)) {
+            match state.load(Ordering::Relaxed) & STATE {
+                QUEUED => queued += 1,
+                CLAIMED => claimed += 1,
+                _ => {}
+            }
+        }
+        (queued, claimed)
+    }
+
     /// Claims a queued request for `worker`: fails if the master withdrew it.
     pub fn claim(&self, slot: usize, generation: u32, worker: u32) -> bool {
         self.get(slot).is_some_and(|state| {

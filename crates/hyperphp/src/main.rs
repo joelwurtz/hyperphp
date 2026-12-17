@@ -1,6 +1,7 @@
 mod config;
 mod files;
 mod listener;
+mod metrics;
 mod resolve;
 mod server;
 mod signals;
@@ -76,6 +77,14 @@ fn main() -> ExitCode {
         }
     }
 
+    let metrics_listener = match config.metrics_listen.as_ref().map(Listener::bind).transpose() {
+        Ok(listener) => listener,
+        Err(err) => {
+            tracing::error!("cannot listen for the metrics: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
     // Before any thread starts, so that every thread inherits the mask.
     let mut blocked = vec![Signal::SIGHUP, Signal::SIGCHLD];
     blocked.extend(signals::STOP);
@@ -103,10 +112,20 @@ fn main() -> ExitCode {
         Some(config.fallback.clone()),
         worker,
     );
-    let app = PhpLayer::new(pool.clone(), routes)
+    let mut php = PhpLayer::new(pool.clone(), routes)
         .body_buffer_size(config.body_buffer_size)
-        .queue_timeout(config.queue_timeout)
-        .layer(StaticFiles::new(&root));
+        .queue_timeout(config.queue_timeout);
+    if let Some(listener) = metrics_listener {
+        let mut registry = prometheus_client::registry::Registry::default();
+        metrics::register_info(&mut registry, mode_name(mode));
+        php = php.metrics(hyperphp_tower::metrics::PhpMetrics::new(&mut registry, &pool));
+        if let Err(err) = metrics::serve(listener, registry) {
+            tracing::error!("cannot serve the metrics: {err}");
+            pool.shutdown(Duration::ZERO);
+            return ExitCode::FAILURE;
+        }
+    }
+    let app = php.layer(StaticFiles::new(&root));
 
     let shutdown = CancellationToken::new();
     let server = Server::start(

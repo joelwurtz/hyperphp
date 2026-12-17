@@ -36,6 +36,8 @@ pub struct PhpLayer<R> {
     pool: Pool,
     resolver: Arc<R>,
     options: Options,
+    #[cfg(feature = "metrics")]
+    metrics: Option<Arc<crate::metrics::PhpMetrics>>,
 }
 
 impl<R> Clone for PhpLayer<R> {
@@ -44,6 +46,8 @@ impl<R> Clone for PhpLayer<R> {
             pool: self.pool.clone(),
             resolver: self.resolver.clone(),
             options: self.options,
+            #[cfg(feature = "metrics")]
+            metrics: self.metrics.clone(),
         }
     }
 }
@@ -57,6 +61,8 @@ impl<R> PhpLayer<R> {
                 body_buffer_size: 1024 * 1024,
                 queue_timeout: Duration::from_secs(30),
             },
+            #[cfg(feature = "metrics")]
+            metrics: None,
         }
     }
 
@@ -72,6 +78,13 @@ impl<R> PhpLayer<R> {
         self.options.queue_timeout = timeout;
         self
     }
+
+    /// Counts the PHP requests in `metrics`.
+    #[cfg(feature = "metrics")]
+    pub fn metrics(mut self, metrics: Arc<crate::metrics::PhpMetrics>) -> Self {
+        self.metrics = Some(metrics);
+        self
+    }
 }
 
 impl<S, R> Layer<S> for PhpLayer<R> {
@@ -83,6 +96,8 @@ impl<S, R> Layer<S> for PhpLayer<R> {
             pool: self.pool.clone(),
             resolver: self.resolver.clone(),
             options: self.options,
+            #[cfg(feature = "metrics")]
+            metrics: self.metrics.clone(),
         }
     }
 }
@@ -93,6 +108,8 @@ pub struct PhpService<S, R> {
     pool: Pool,
     resolver: Arc<R>,
     options: Options,
+    #[cfg(feature = "metrics")]
+    metrics: Option<Arc<crate::metrics::PhpMetrics>>,
 }
 
 impl<S: Clone, R> Clone for PhpService<S, R> {
@@ -102,6 +119,8 @@ impl<S: Clone, R> Clone for PhpService<S, R> {
             pool: self.pool.clone(),
             resolver: self.resolver.clone(),
             options: self.options,
+            #[cfg(feature = "metrics")]
+            metrics: self.metrics.clone(),
         }
     }
 }
@@ -140,9 +159,26 @@ where
 
         let pool = self.pool.clone();
         let options = self.options;
+        #[cfg(feature = "metrics")]
+        let metrics = self.metrics.clone().map(crate::metrics::RequestMetrics::start);
 
         Box::pin(async move {
             let response = php(&pool, options, &parts, &script, body).await;
+
+            #[cfg(feature = "metrics")]
+            if let Some(mut metrics) = metrics {
+                let queue_time = response.extensions().get::<crate::QueueTime>().map(|t| t.0);
+                metrics.respond(response.status(), queue_time);
+                return Ok(response.map(|body| {
+                    crate::metrics::MeteredBody {
+                        body,
+                        _metrics: metrics,
+                    }
+                    .map_err(|never| match never {})
+                    .boxed_unsync()
+                }));
+            }
+
             Ok(response.map(|body| body.map_err(|never| match never {}).boxed_unsync()))
         })
     }

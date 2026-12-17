@@ -30,7 +30,7 @@ use http::StatusCode;
 
 use crate::{
     lifecycle,
-    request::{Job, RequestBody, RequestInfo, ResponseHead, ResponseWriter, ServerVars},
+    request::{Job, RequestBody, RequestInfo, ResponseHead, ResponseWriter, ServerVars, monotonic_ns},
     sapi::{Context, starting},
 };
 
@@ -71,6 +71,16 @@ impl WorkerScript {
             document_root: document_root.to_string_lossy().into_owned(),
         })
     }
+}
+
+/// What the workers of a pool do at a moment.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PoolStats {
+    pub workers: usize,
+    /// Workers running a request.
+    pub busy: usize,
+    /// Requests waiting for a worker.
+    pub queued: usize,
 }
 
 /// Where a worker takes its requests.
@@ -130,6 +140,11 @@ pub fn work(jobs: &Arc<dyn JobSource>, options: &WorkerOptions) {
 /// `context` must stay alive and in place until [`uninstall`], or another `install`, after the
 /// SAPI was deactivated.
 unsafe fn install(context: &mut Context) {
+    if context.info.queued_at != 0 {
+        let waited = monotonic_ns().saturating_sub(context.info.queued_at);
+        context.writer.set_queue_time(Duration::from_nanos(waited));
+    }
+
     // SAFETY: `SG` is the SAPI globals of this thread, which runs one request at a time.
     unsafe {
         let globals = &mut *ext_php_rs_sapi_globals();
@@ -350,6 +365,7 @@ fn boot_context(script: &WorkerScript) -> Box<Context> {
                 .duration_since(std::time::SystemTime::UNIX_EPOCH)
                 .map_or(0.0, |d| d.as_secs_f64()),
             head_only: false,
+            queued_at: 0,
         },
         server_vars,
         body: RequestBody::Empty,

@@ -146,14 +146,32 @@ while (hyperphp_handle_request($handler)) {
 hyperphp [ROOT] [--listen ADDR]... [--mode auto|threads|process] [--workers N]
          [--io-threads N] [--max-requests N] [--queue-size N] [--queue-timeout 30s]
          [--body-buffer-size BYTES] [--fallback index.php] [--index index.php]
-         [--worker script.php] [-c php.ini | -n] [-d name=value]... [--shutdown-timeout 30s] [--debug]
+         [--worker script.php] [-c php.ini | -n] [-d name=value]... [--metrics-listen ADDR]
+         [--shutdown-timeout 30s] [--debug]
 ```
 
-`--listen` takes `host:port`, `:port` or `unix:/path`.
+`--listen` and `--metrics-listen` take `host:port`, `:port` or `unix:/path`.
 
 PHP finds its php.ini as with the other SAPIs: `PHPRC`, then the configuration path PHP was built
 with, plus the `.ini` files of its scan directory (`PHP_INI_SCAN_DIR`). `-c` gives another
 php.ini, `-n` loads none, and `-d` entries win over the php.ini.
+
+## Metrics
+
+`--metrics-listen 127.0.0.1:9100` serves Prometheus metrics on `/metrics`, on its own address:
+
+| Metric | What it counts |
+| --- | --- |
+| `hyperphp_php_requests_total{status}` | PHP requests answered, by status. The static files do not count. |
+| `hyperphp_php_request_duration_seconds` | From the request to the end of its response (histogram). |
+| `hyperphp_php_queue_time_seconds` | How long a request waited for a free worker (histogram). |
+| `hyperphp_php_requests_in_flight` | PHP requests not answered yet. |
+| `hyperphp_workers`, `hyperphp_workers_busy` | The PHP workers, and the ones running a request. |
+| `hyperphp_queue_length` | Requests waiting for a worker. |
+| `hyperphp_info{version, mode}` | Always 1. |
+
+The worker measures the queue time with the monotonic clock of the machine, the same in every
+process. A request whose client goes away before its response counts in no total.
 
 ## Build
 
@@ -220,7 +238,7 @@ arguments: `-L`, `-l`, paths of `.a` files), or by default those of `php-config 
 | --- | --- |
 | `hyperphp-sapi` | Starts PHP and runs its requests and worker scripts, without a web server. `threads` feature: PHP threads in this process. |
 | `hyperphp-process` | Worker processes forked from a zygote, sharing one queue, as php-fpm. Any PHP. |
-| `hyperphp-tower` | A tower layer: the requests its resolver finds a PHP script for go to PHP, the others to the next service. |
+| `hyperphp-tower` | A tower layer: the requests its resolver finds a PHP script for go to PHP, the others to the next service. `metrics` feature: the metrics above, in a `prometheus-client` registry (`PhpMetrics`, `PhpLayer::metrics`). |
 | `hyperphp` | The server binary, built on `hyperphp-tower`. |
 
 ```rust
