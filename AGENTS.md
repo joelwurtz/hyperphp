@@ -120,11 +120,15 @@ Breaking one of these does not always fail a test at once. Keep them in mind for
 
 `bench/README.md` has the commands, the variables and the results.
 
-- One server at a time on port 18300, pinned with `taskset`: `SERVER_CPUS` (0-11) and
-  `CLIENT_CPUS` (12-15). `bench/lib.sh` refuses to start when the port is taken. Stop the
+- One server at a time on port 18300, pinned with `taskset` on whole physical cores (CPU n and
+  n+8 are one core): `SERVER_CPUS`, `CLIENT_CPUS`, and `DB_CPUS` for the MariaDB of the Symfony
+  application (Docker, `bench/db.sh`). `bench/lib.sh` refuses to start when the port is taken. Stop the
   leftovers with `pkill -x`, never `pkill -f`, which matches your own shell.
 - The FrankenPHP process is named `frankenphp-linu` (truncated), and Caddy binds with
   `SO_REUSEPORT`, so a stale instance silently shares the port. This inflated early results.
+- FrankenPHP is a Go program: with the Go defaults it leaves its CPUs idle. `FRANKENPHP_ENV`
+  (`GOMAXPROCS`, `GOGC`) keeps them busy; check the CPUs of every server under load before
+  concluding.
 - Only compare numbers of the same session: a reboot or another load moves them by 5-10 %.
 - Check `sleep.php` with Little's law. 256 clients on 16 workers of 10 ms give 1 600 req/s and
   160 ms each. A p99 below the average means some requests never finished: starvation.

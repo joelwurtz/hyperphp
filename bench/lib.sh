@@ -7,6 +7,8 @@
 #   SCENARIOS       "route:concurrency" pairs
 #   SMOKE_ROUTES    routes compared between the servers in smoke mode
 #
+#   SERVER_CPUS, CLIENT_CPUS defaults of the script, whole physical cores (CPU n and n+8 are one)
+#
 # Each server runs alone on SERVER_CPUS, oha on CLIENT_CPUS, with WORKERS PHP workers.
 
 set -uo pipefail
@@ -18,8 +20,8 @@ RUN=$BENCH/.run
 DURATION=${DURATION:-10s}
 WARMUP=${WARMUP:-2s}
 WORKERS=${WORKERS:-16}
-SERVER_CPUS=${SERVER_CPUS:-0-11}
-CLIENT_CPUS=${CLIENT_CPUS:-12-15}
+SERVER_CPUS=${SERVER_CPUS:-$DEFAULT_SERVER_CPUS}
+CLIENT_CPUS=${CLIENT_CPUS:-$DEFAULT_CLIENT_CPUS}
 NGINX_WORKERS=${NGINX_WORKERS:-16}
 PORT=${PORT:-18300}
 
@@ -28,6 +30,10 @@ HYPERPHP_THREADS=${HYPERPHP_THREADS:-$REPO/target/zts/release/hyperphp}
 HYPERPHP_PROCESS=${HYPERPHP_PROCESS:-$REPO/target/release/hyperphp}
 FRANKENPHP=${FRANKENPHP:-$RUN/bin/frankenphp}
 PHP_FPM=${PHP_FPM:-php-fpm}
+# The Go runtime of FrankenPHP: by default it leaves the server CPUs about 15 % idle. Two Go
+# threads per CPU and a less frequent GC keep them busy (+15 to +30 % requests).
+FRANKENPHP_ENV=${FRANKENPHP_ENV:-GOMAXPROCS=$((2 * $(taskset -c "$SERVER_CPUS" nproc))) GOGC=400}
+read -r -a FRANKENPHP_ENV <<< "$FRANKENPHP_ENV"
 # More hyperphp options, as `-d opcache.jit=tracing`.
 read -r -a HYPERPHP_ARGS <<< "${HYPERPHP_ARGS:-}"
 NGINX_CONF_DIR=${NGINX_CONF_DIR:-/etc/nginx}
@@ -134,9 +140,9 @@ start_server() {
       "${cpus[@]}" "$PHP_FPM" -y "$RUN/php-fpm.conf" > "$log" 2>&1 &
       "${cpus[@]}" nginx -c "$RUN/nginx.conf" -p "$RUN/nginx" -g 'daemon off;' >> "$log" 2>&1 & ;;
     frankenphp)
-      "${cpus[@]}" "$FRANKENPHP" run --config "$RUN/Caddyfile" --adapter caddyfile > "$log" 2>&1 & ;;
+      "${cpus[@]}" env "${FRANKENPHP_ENV[@]}" "$FRANKENPHP" run --config "$RUN/Caddyfile" --adapter caddyfile > "$log" 2>&1 & ;;
     frankenphp-worker)
-      "${cpus[@]}" "$FRANKENPHP" run --config "$RUN/Caddyfile.worker" --adapter caddyfile > "$log" 2>&1 & ;;
+      "${cpus[@]}" env "${FRANKENPHP_ENV[@]}" "$FRANKENPHP" run --config "$RUN/Caddyfile.worker" --adapter caddyfile > "$log" 2>&1 & ;;
     hyperphp-threads)
       "${cpus[@]}" "$HYPERPHP_THREADS" "$APP_ROOT" -l "127.0.0.1:$PORT" --mode threads -w "$WORKERS" --io-threads 4 "${HYPERPHP_ARGS[@]}" > "$log" 2>&1 & ;;
     hyperphp-threads-worker)

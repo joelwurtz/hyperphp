@@ -2,6 +2,9 @@
 
 namespace App\Controller;
 
+use App\Entity\Product;
+use Doctrine\ORM\EntityManagerInterface;
+use Doctrine\ORM\Tools\Pagination\Paginator;
 use Symfony\Bundle\FrameworkBundle\Controller\AbstractController;
 use Symfony\Component\HttpFoundation\JsonResponse;
 use Symfony\Component\HttpFoundation\Request;
@@ -26,6 +29,45 @@ final class BenchController extends AbstractController
     public function page(): Response
     {
         return $this->render('products.html.twig', ['products' => $this->products()]);
+    }
+
+    /** One row by its primary key, as JSON. */
+    #[Route('/db/product/{id}', name: 'db_product')]
+    public function dbProduct(EntityManagerInterface $em, int $id): JsonResponse
+    {
+        $product = $em->find(Product::class, $id) ?? throw $this->createNotFoundException();
+
+        return $this->json([
+            'id' => $product->id,
+            'name' => $product->name,
+            'category' => $product->category->id,
+            'price' => $product->price,
+            'description' => $product->description,
+        ]);
+    }
+
+    /** A page of a list: the products of a category, with their category, and the count of pages. */
+    #[Route('/db/products', name: 'db_products')]
+    public function dbProducts(EntityManagerInterface $em, Request $request): Response
+    {
+        $query = $em->createQueryBuilder()
+            ->select('p', 'c')
+            ->from(Product::class, 'p')
+            ->join('p.category', 'c')
+            ->where('c.id = :category')
+            ->andWhere('p.price >= :min')
+            ->orderBy('p.price', 'ASC')
+            ->setParameter('category', $request->query->getInt('category', 7))
+            ->setParameter('min', '100')
+            ->setFirstResult(($request->query->getInt('page', 3) - 1) * 20)
+            ->setMaxResults(20)
+            ->getQuery();
+        $products = new Paginator($query, fetchJoinCollection: false);
+
+        return $this->render('db_products.html.twig', [
+            'products' => $products,
+            'pages' => (int) ceil(\count($products) / 20),
+        ]);
     }
 
     /** What the server runs PHP with: compare it between servers before comparing their numbers. */

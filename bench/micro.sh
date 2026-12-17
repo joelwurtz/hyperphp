@@ -2,6 +2,8 @@
 # Usage: bench/micro.sh
 # Small PHP scripts: what the servers cost around PHP. See bench/README.md.
 
+DEFAULT_SERVER_CPUS=0-5,8-13
+DEFAULT_CLIENT_CPUS=6-7,14-15
 source "$(dirname "$0")/lib.sh"
 
 APP_ROOT=$BENCH/micro

@@ -1,0 +1,14 @@
+{% extends 'base.html.twig' %}
+
+{% block title %}Products{% endblock %}
+
+{% block body %}
+    <h1>{{ pages }} pages</h1>
+    <ul>
+    {% for product in products %}
+        <li><a href="{{ path('db_product', {id: product.id}) }}">{{ product.name|upper }}</a>
+            {{ product.category.name }} {{ product.price|number_format(2) }} &euro;
+            {{ product.createdAt|date('Y-m-d') }} {{ product.description|slice(0, 60) }}</li>
+    {% endfor %}
+    </ul>
+{% endblock %}
