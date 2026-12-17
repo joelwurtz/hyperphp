@@ -24,6 +24,8 @@ use hyperphp_sapi::{
 pub const REQUEST: u8 = 1;
 /// Master to worker: the next chunk of the body, empty at its end.
 pub const BODY: u8 = 2;
+/// Master to worker: the body ended before its end.
+pub const BODY_INCOMPLETE: u8 = 3;
 /// Worker to master: PHP reads the body.
 pub const READ_BODY: u8 = 10;
 /// Worker to master: the whole response.

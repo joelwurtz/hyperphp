@@ -16,24 +16,24 @@ Symfony, 6 with the small scripts.
 
 | | nginx + php-fpm | FrankenPHP | FrankenPHP worker | hyperphp process | hyperphp process worker | hyperphp threads | hyperphp threads worker |
 |---|---|---|---|---|---|---|---|
-| Symfony `/hello` | 11 922 | 11 181 | 31 113 | 11 583 | 48 959 | 11 555 | **51 181** |
-| Symfony `/api/products` (JSON) | 10 254 | 9 699 | 23 729 | 10 200 | 33 074 | 10 231 | **35 206** |
-| Symfony `/products` (Twig) | 5 081 | 4 701 | 8 063 | 4 841 | **8 700** | 4 698 | 8 461 |
-| Symfony + MariaDB: one product | 5 526 | 5 637 | 20 416 | 4 801 | 21 045 | 5 206 | **24 730** |
-| Symfony + MariaDB: a page of products | 3 030 | 3 109 | **6 024** | 2 762 | 5 712 | 2 802 | 5 526 |
-| `hello.php` | 100 575 | 77 189 | 141 363 | 206 965 | 230 749 | 203 679 | **233 849** |
-| `json.php` | 43 602 | 45 655 | 63 672 | 73 549 | 80 360 | 75 878 | **86 309** |
-| `static.txt` (100 KB) | **115 563** | 58 904 | 62 954 | 57 402 | 56 088 | 56 887 | 58 644 |
+| Symfony `/hello` | 11 791 | 11 138 | 30 400 | 11 757 | 49 053 | 11 573 | **49 094** |
+| Symfony `/api/products` (JSON) | 10 192 | 9 597 | 23 324 | 10 540 | 33 501 | 10 276 | **34 072** |
+| Symfony `/products` (Twig) | 5 064 | 4 676 | 7 958 | 5 003 | **8 826** | 4 721 | 8 357 |
+| Symfony + MariaDB: one product | 5 526 | 5 475 | 19 862 | 5 508 | **24 382** | 5 253 | 24 144 |
+| Symfony + MariaDB: a page of products | 3 080 | 3 017 | 5 998 | 3 041 | **6 440** | 2 874 | 6 122 |
+| `hello.php` | 103 157 | 80 427 | 102 746 | 210 535 | 218 111 | 202 008 | **225 989** |
+| `json.php` | 46 188 | 46 308 | 55 498 | 71 814 | 79 863 | 74 557 | **85 677** |
+| `static.txt` (100 KB) | **137 088** | 61 389 | 64 975 | 56 795 | 57 754 | 61 152 | 59 919 |
 
 How to read it:
 
 - **Worker mode** keeps the application in memory between two requests. On Symfony, hyperphp
-  then serves 1.5 to 1.6 times the requests of FrankenPHP in worker mode. On the Twig page,
+  then serves 1.4 to 1.6 times the requests of FrankenPHP in worker mode. On the Twig page,
   rendering takes most of the time, so the servers are closer.
 - **With a database**, worker mode also keeps the connection: about 4 times the requests for one
   product. On the page of products, Doctrine and Twig take most of the time, and MariaDB is almost
-  busy too: the three servers in worker mode are within the noise of each other (about 10 %
-  between two runs).
+  busy too: the three servers in worker mode are within about 10 % of each other, the noise
+  between two runs.
 - **Without a worker**, Symfony boots on every request, and that costs more than any server: the
   servers are close.
 - **process** (NTS PHP, one process per worker) and **threads** (ZTS PHP, one thread per worker)

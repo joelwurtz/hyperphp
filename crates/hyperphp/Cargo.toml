@@ -40,7 +40,7 @@ ext-php-rs-build = { workspace = true, optional = true }
 
 [dev-dependencies]
 md5 = "0.8"
-reqwest = { version = "0.13", default-features = false, features = ["blocking", "http2", "json", "form"] }
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "http2", "json", "form", "multipart"] }
 serde_json = "1.0"
 
 [[test]]

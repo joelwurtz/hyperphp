@@ -19,11 +19,9 @@ use ext_php_rs::{
     ffi::{
         _zend_file_handle__bindgen_ty_1, PHP_INI_USER, ZEND_INI_STAGE_RUNTIME, ZEND_RESULT_CODE_SUCCESS,
         ext_php_rs_executor_globals, ext_php_rs_sapi_globals, php_execute_script, php_handle_auth_data,
-        php_output_activate, php_output_deactivate, php_output_end_all, php_request_shutdown, php_request_startup,
-        sapi_activate, sapi_deactivate_destroy, sapi_deactivate_module, sapi_send_headers, zend_activate_auto_globals,
-        zend_alter_ini_entry_chars, zend_destroy_file_handle, zend_file_handle, zend_ini_deactivate, zend_ini_entry,
-        zend_ini_long, zend_is_auto_global_str, zend_is_unwind_exit, zend_set_timeout, zend_stream_init_filename,
-        zend_unset_timeout,
+        php_output_end_all, php_request_shutdown, php_request_startup, sapi_send_headers, zend_alter_ini_entry_chars,
+        zend_destroy_file_handle, zend_file_handle, zend_ini_deactivate, zend_ini_entry, zend_ini_long,
+        zend_is_unwind_exit, zend_set_timeout, zend_stream_init_filename, zend_unset_timeout,
     },
     types::{ZendCallable, ZendStr},
     zend::{bailout, try_catch},
@@ -31,8 +29,9 @@ use ext_php_rs::{
 use http::StatusCode;
 
 use crate::{
+    lifecycle,
     request::{Job, RequestBody, RequestInfo, ResponseHead, ResponseWriter, ServerVars},
-    sapi::Context,
+    sapi::{Context, starting},
 };
 
 /// A worker script that stops before it served a request fails to boot: wait that long before
@@ -173,22 +172,27 @@ fn run_request(mut context: Box<Context>) {
     unsafe { install(&mut context) };
 
     // SAFETY: the request info and the server context of this thread are set.
-    let started = try_catch(|| unsafe { php_request_startup() } == ZEND_RESULT_CODE_SUCCESS).unwrap_or(false);
+    let started =
+        starting(|| try_catch(|| unsafe { php_request_startup() } == ZEND_RESULT_CODE_SUCCESS).unwrap_or(false));
 
-    if started {
-        let script = context.info.script_filename.as_c_str();
-        // A bailout (fatal error, `exit`) ends the script: the request still shuts down below.
-        let _ = try_catch(AssertUnwindSafe(|| execute_script(script)));
-    } else {
+    if !started {
         tracing::error!("PHP request start up failed");
         context
             .writer
             .set_head(ResponseHead::status(StatusCode::SERVICE_UNAVAILABLE));
+    } else if context.body.is_incomplete() {
+        // PHP read the form data, which ended early: the script would take a part for the whole.
+        context.writer.set_head(ResponseHead::status(StatusCode::BAD_REQUEST));
+    } else {
+        let script = context.info.script_filename.as_c_str();
+        // A bailout (fatal error, `exit`) ends the script: the request still shuts down below.
+        let _ = try_catch(AssertUnwindSafe(|| execute_script(script)));
     }
 
     // SAFETY: a request was started on this thread, or failed to start: both need the shut down.
     let _ = try_catch(|| unsafe { php_request_shutdown(ptr::null_mut()) });
     uninstall();
+    crate::env::reset();
 
     context.writer.finish();
 }
@@ -210,7 +214,9 @@ fn execute_script(script: &CStr) {
     unsafe {
         zend_stream_init_filename(&raw mut file_handle, script.as_ptr());
         file_handle.primary_script = true;
-        php_execute_script(&raw mut file_handle);
+        if lifecycle::check_primary_script(script) {
+            php_execute_script(&raw mut file_handle);
+        }
         zend_destroy_file_handle(&raw mut file_handle);
     }
 }
@@ -218,8 +224,13 @@ fn execute_script(script: &CStr) {
 /// The state of the worker script running on this thread.
 struct WorkerState {
     jobs: Arc<dyn JobSource>,
-    /// The request the SAPI is active for: the start of the script, then the last request served.
+    script: WorkerScript,
+    /// The last request: the start of the script, then the last request served. The SAPI stays
+    /// pointed at it between two requests, for the output of the script, which is logged.
     current: Box<Context>,
+    /// A request is active for `current`: the start of the script, a request whose handler failed
+    /// or the rest of the script once the server stops.
+    active: bool,
     /// Requests served since the script started.
     served: u64,
     /// The INI entries the script changed before its first request, `(name, value)`: they stay,
@@ -236,11 +247,19 @@ thread_local! {
 
 /// Runs the worker script, and starts it again when it ends, until the queue closes.
 fn run_worker(jobs: &Arc<dyn JobSource>, script: &WorkerScript) {
+    lifecycle::set_worker_thread(true);
+    run_worker_script(jobs, script);
+    lifecycle::set_worker_thread(false);
+}
+
+fn run_worker_script(jobs: &Arc<dyn JobSource>, script: &WorkerScript) {
     loop {
         let started_at = Instant::now();
         let mut state = Box::new(WorkerState {
             jobs: jobs.clone(),
+            script: script.clone(),
             current: boot_context(script),
+            active: true,
             served: 0,
             boot_ini: None,
             closed: false,
@@ -260,14 +279,21 @@ fn run_worker(jobs: &Arc<dyn JobSource>, script: &WorkerScript) {
             tracing::error!("PHP request start up failed for the worker script");
         }
 
-        // SAFETY: the script request was started, or failed to start: both need the shut down.
-        let _ = try_catch(|| unsafe { php_request_shutdown(ptr::null_mut()) });
-        uninstall();
-
         let Some(mut state) = WORKER.take() else {
             tracing::error!("the worker script state is gone");
             return;
         };
+        // The script returned after a request ended: the shut down needs one.
+        // SAFETY: the script ended on this thread.
+        if started && !state.active {
+            unsafe { start_idle(&mut state) };
+        }
+
+        // SAFETY: the script request was started, or failed to start: both need the shut down.
+        let _ = try_catch(|| unsafe { php_request_shutdown(ptr::null_mut()) });
+        uninstall();
+        crate::env::reset();
+        lifecycle::worker_script_end();
         state.current.writer.finish();
 
         if state.closed {
@@ -283,11 +309,13 @@ fn run_worker(jobs: &Arc<dyn JobSource>, script: &WorkerScript) {
 
 /// The request the worker script starts in: no client, its output is logged.
 fn boot_context(script: &WorkerScript) -> Box<Context> {
-    let mut server_vars = ServerVars::with_capacity(6);
+    let mut server_vars = ServerVars::with_capacity(8);
     server_vars.push(
         b"SERVER_SOFTWARE",
         concat!("hyperphp/", env!("CARGO_PKG_VERSION")).as_bytes(),
     );
+    server_vars.push(b"REQUEST_METHOD", b"GET");
+    server_vars.push(b"REQUEST_URI", script.name.as_bytes());
     server_vars.push(b"DOCUMENT_ROOT", script.document_root.as_bytes());
     server_vars.push(b"SCRIPT_FILENAME", script.filename.as_bytes());
     server_vars.push(b"SCRIPT_NAME", script.name.as_bytes());
@@ -379,10 +407,40 @@ unsafe fn finish(context: &mut Context) {
     context.writer.finish();
 }
 
-/// `hyperphp_handle_request()`: waits for the next request, runs `handler` for it and sends the
-/// response. Returns `false` once the server stops.
+/// Ends the request of `state.current`, once its response is sent.
 ///
-/// When `handler` throws or fails, the response stays open: PHP writes the error into it, as it
+/// # Safety
+///
+/// A request of the worker script is active on this thread, for `state.current`.
+unsafe fn end_request(state: &mut WorkerState) {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        lifecycle::worker_request_shutdown();
+        restore_ini(&mut state.boot_ini);
+    }
+    state.active = false;
+}
+
+/// Starts a request with no client for the rest of the script: its output is logged, and
+/// `php_request_shutdown` ends it.
+///
+/// # Safety
+///
+/// The worker script runs on this thread, between two requests.
+unsafe fn start_idle(state: &mut WorkerState) {
+    state.current = boot_context(&state.script);
+    // SAFETY: guaranteed by the caller. `state.current` lives until the end of the script.
+    unsafe {
+        install(&mut state.current);
+        lifecycle::worker_request_startup();
+    }
+    state.active = true;
+}
+
+/// `hyperphp_handle_request()`: waits for the next request, runs `handler` for it, sends the
+/// response and ends the request. Returns `false` once the server stops.
+///
+/// When `handler` throws or fails, the request stays open: PHP writes the error into it, as it
 /// would for a script, and the script ends unless it catches the exception.
 pub fn handle_request(handler: &ZendCallable) -> bool {
     let Some(mut state) = WORKER.take() else {
@@ -390,45 +448,72 @@ pub fn handle_request(handler: &ZendCallable) -> bool {
         return false;
     };
 
-    // SAFETY: a request is active on this thread, for `state.current`: the start of the script, or
-    // the previous request when the script caught what its handler threw.
-    unsafe {
-        finish(&mut state.current);
-        // Waiting is not running: the time limit only covers the requests.
-        zend_unset_timeout();
+    // The start of the script, or a request whose handler threw and the script caught it.
+    if state.active {
+        // SAFETY: a request is active on this thread, for `state.current`.
+        unsafe {
+            finish(&mut state.current);
+            end_request(&mut state);
+        }
     }
 
-    let Some(context) = state.jobs.recv() else {
-        state.closed = true;
-        WORKER.set(Some(state));
-        return false;
-    };
+    loop {
+        // Waiting is not running: the time limit only covers the requests.
+        // SAFETY: the worker script runs on this thread.
+        unsafe { zend_unset_timeout() };
 
-    state.served += 1;
+        let Some(context) = state.jobs.recv() else {
+            state.closed = true;
+            // SAFETY: the worker script runs on this thread, between two requests.
+            unsafe { start_idle(&mut state) };
+            WORKER.set(Some(state));
+            return false;
+        };
 
-    // Ends the previous request, then activates the SAPI for this one, as `php_request_shutdown`
-    // and `php_request_startup` do for the output, the SAPI and the superglobals, without touching
-    // the state of the script.
-    // SAFETY: a request is active on this thread. The previous context stays alive until the SAPI
-    // deactivated for it (which reads the rest of its body), the new one until the next call or
-    // the end of the script.
-    unsafe {
-        php_output_deactivate();
-        sapi_deactivate_module();
-        sapi_deactivate_destroy();
-        restore_ini(&mut state.boot_ini);
-
+        state.served += 1;
+        // The SAPI ended the previous request: nothing points to it any more once the new one is
+        // installed.
         state.current = context;
-        install(&mut state.current);
 
-        php_output_activate();
-        sapi_activate();
-        zend_activate_auto_globals();
-        // `$_SERVER` and `$_REQUEST` are only built when the code using them is compiled, which
-        // the script did already: build them for this request.
-        zend_is_auto_global_str(c"_SERVER".as_ptr(), 7);
-        zend_is_auto_global_str(c"_REQUEST".as_ptr(), 8);
+        // SAFETY: the worker script runs on this thread, between two requests. `state.current`
+        // lives until the next call or the end of the script.
+        let started = unsafe {
+            install(&mut state.current);
+            starting(|| lifecycle::worker_request_startup())
+        };
+        state.active = true;
 
+        if !started {
+            // The engine cannot run the script after a bailout: end it, its request shuts down.
+            state
+                .current
+                .writer
+                .set_head(ResponseHead::status(StatusCode::INTERNAL_SERVER_ERROR));
+            WORKER.set(Some(state));
+            // SAFETY: nothing of this frame needs a destructor any more.
+            unsafe { bailout() };
+        }
+
+        if state.current.body.is_incomplete() {
+            // PHP read the form data, which ended early: the handler would take a part for the
+            // whole.
+            state
+                .current
+                .writer
+                .set_head(ResponseHead::status(StatusCode::BAD_REQUEST));
+            // SAFETY: the request of `state.current` is active on this thread.
+            unsafe {
+                finish(&mut state.current);
+                end_request(&mut state);
+            }
+            continue;
+        }
+
+        break;
+    }
+
+    // SAFETY: the request of `state.current` is active on this thread.
+    unsafe {
         let limit = zend_ini_long(c"max_execution_time".as_ptr(), 18, Default::default());
         if limit > 0 {
             zend_set_timeout(limit, false);
@@ -456,7 +541,10 @@ pub fn handle_request(handler: &ZendCallable) -> bool {
         }
     } else if result.as_ref().is_ok_and(Result::is_ok) {
         // SAFETY: the request of `state.current` is active on this thread.
-        unsafe { finish(&mut state.current) };
+        unsafe {
+            finish(&mut state.current);
+            end_request(&mut state);
+        }
     }
 
     let bailed_out = result.is_err();

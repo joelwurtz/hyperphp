@@ -19,8 +19,8 @@ pub trait Link: Send {
     fn send_chunk(&mut self, data: &[u8]) -> std::io::Result<()>;
     /// Ends a streamed response.
     fn send_end(&mut self) -> std::io::Result<()>;
-    /// The next chunk of the body, empty or `None` at its end.
-    fn read_body(&mut self) -> Option<Bytes>;
+    /// The next chunk of the body, empty at its end.
+    fn read_body(&mut self) -> Result<Bytes, BodyIncomplete>;
     /// The response ended: the server no longer serves the body.
     fn end(&mut self);
     /// The client went away.
@@ -150,6 +150,14 @@ impl ServerVars {
     }
 }
 
+/// The request body ended before its end: the client went away, or sent less than its
+/// `content-length`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BodyIncomplete;
+
+/// A chunk of a streamed request body.
+pub type BodyChunk = Result<Bytes, BodyIncomplete>;
+
 /// The request body, read by PHP through `read_post`.
 pub enum RequestBody {
     Empty,
@@ -158,7 +166,7 @@ pub enum RequestBody {
     /// What was read before PHP started, then the rest as it comes.
     Streaming {
         buffered: Bytes,
-        rest: flume::Receiver<Bytes>,
+        rest: flume::Receiver<BodyChunk>,
     },
     /// In a worker process: what came with the request, then the rest asked to the master.
     Remote {
@@ -166,6 +174,8 @@ pub enum RequestBody {
         conn: SharedLink,
         more: bool,
     },
+    /// The body ended early: what PHP read of it is not the whole.
+    Incomplete,
 }
 
 impl RequestBody {
@@ -177,7 +187,7 @@ impl RequestBody {
 
         while read < out.len() {
             match self {
-                Self::Empty => break,
+                Self::Empty | Self::Incomplete => break,
                 Self::Buffered(buffered) | Self::Streaming { buffered, .. } | Self::Remote { buffered, .. }
                     if !buffered.is_empty() =>
                 {
@@ -187,17 +197,27 @@ impl RequestBody {
                 }
                 Self::Buffered(_) | Self::Remote { more: false, .. } => *self = Self::Empty,
                 Self::Streaming { buffered, rest } => match rest.recv() {
-                    Ok(chunk) => *buffered = chunk,
+                    Ok(Ok(chunk)) => *buffered = chunk,
+                    Ok(Err(BodyIncomplete)) => *self = Self::Incomplete,
                     Err(_) => *self = Self::Empty,
                 },
-                Self::Remote { buffered, conn, more } => match conn.lock().read_body() {
-                    Some(chunk) if !chunk.is_empty() => *buffered = chunk,
-                    _ => *more = false,
-                },
+                Self::Remote { buffered, conn, more } => {
+                    let next = conn.lock().read_body();
+                    match next {
+                        Ok(chunk) if !chunk.is_empty() => *buffered = chunk,
+                        Ok(_) => *more = false,
+                        Err(BodyIncomplete) => *self = Self::Incomplete,
+                    }
+                }
             }
         }
 
         read
+    }
+
+    /// The body ended before its end.
+    pub fn is_incomplete(&self) -> bool {
+        matches!(self, Self::Incomplete)
     }
 }
 
@@ -256,6 +276,9 @@ pub struct ResponseWriter {
     buf: BytesMut,
     head_only: bool,
     aborted: bool,
+    /// The response ended early (`fastcgi_finish_request()`): the output of the rest of the script
+    /// goes nowhere.
+    discard: bool,
 }
 
 impl ResponseWriter {
@@ -266,6 +289,7 @@ impl ResponseWriter {
             buf: BytesMut::new(),
             head_only,
             aborted: false,
+            discard: false,
         }
     }
 
@@ -321,8 +345,18 @@ impl ResponseWriter {
         }
     }
 
+    /// The response was sent: what the script writes now is not part of it.
+    pub fn is_finished(&self) -> bool {
+        !self.is_open()
+    }
+
+    /// The client went away: the output goes nowhere.
+    pub fn is_aborted(&self) -> bool {
+        self.aborted
+    }
+
     pub fn write(&mut self, data: &[u8]) {
-        if self.aborted || self.head_only {
+        if self.aborted || self.head_only || self.discard {
             return;
         }
 
@@ -384,6 +418,13 @@ impl ResponseWriter {
             Sink::Remote { conn, .. } => conn.lock().send_chunk(&chunk).is_ok(),
             Sink::Log => true,
         };
+    }
+
+    /// Ends the response while the script goes on, as `fastcgi_finish_request()`: its output is
+    /// dropped.
+    pub fn finish_request(&mut self) {
+        self.finish();
+        self.discard = true;
     }
 
     /// Ends the response: sends it whole if it did not start yet. The output written afterwards is
@@ -463,7 +504,7 @@ mod tests {
             buffered: Bytes::from_static(b"abc"),
             rest,
         };
-        sender.send(Bytes::from_static(b"defg")).unwrap();
+        sender.send(Ok(Bytes::from_static(b"defg"))).unwrap();
         drop(sender);
 
         // Only the last read is short, across the end of the buffered part and of every chunk.
@@ -475,6 +516,22 @@ mod tests {
         .collect::<Vec<_>>();
 
         assert_eq!(reads, [&b"ab"[..], b"cd", b"ef", b"g"]);
+        assert_eq!(body.read(&mut out), 0);
+        assert!(!body.is_incomplete());
+    }
+
+    #[test]
+    fn body_ending_early_is_incomplete() {
+        let (sender, rest) = flume::bounded(4);
+        let mut body = RequestBody::Streaming {
+            buffered: Bytes::from_static(b"abc"),
+            rest,
+        };
+        sender.send(Err(BodyIncomplete)).unwrap();
+
+        let mut out = [0; 8];
+        assert_eq!(body.read(&mut out), 3);
+        assert!(body.is_incomplete());
         assert_eq!(body.read(&mut out), 0);
     }
 

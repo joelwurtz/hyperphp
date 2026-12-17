@@ -5,7 +5,11 @@ $count = 0;
 // Set while the worker boots: it stays for every request.
 ini_set('precision', '10');
 $boot = bin2hex(random_bytes(4));
-echo "worker booted\n";
+echo "worker booted at {$_SERVER['REQUEST_URI']}\n";
+// As frameworks do: warnings become exceptions.
+set_error_handler(static function (int $level, string $message): bool {
+    throw new ErrorException($message, 0, $level);
+}, E_WARNING);
 
 $handler = static function () use (&$count, $boot): void {
     $count++;
@@ -57,6 +61,39 @@ $handler = static function () use (&$count, $boot): void {
             break;
         case '/large':
             echo str_repeat('a', 200_000);
+            break;
+        case '/session':
+            session_start();
+            $_SESSION['n'] = ($_SESSION['n'] ?? 0) + 1;
+            echo json_encode(['id' => session_id(), 'n' => $_SESSION['n']]);
+            break;
+        case '/fds':
+            file_get_contents('php://input');
+            echo count(scandir('/proc/self/fd'));
+            break;
+        case '/files':
+            echo json_encode(array_keys($_FILES));
+            break;
+        case '/vars':
+            echo count($_GET);
+            break;
+        case '/late-header':
+            echo 'x';
+            header('X-Late: 1');
+            break;
+        case '/putenv':
+            $before = getenv('HYPERPHP_LEAK');
+            putenv('HYPERPHP_LEAK=yes');
+            echo json_encode($before);
+            break;
+        case '/memory':
+            echo memory_get_usage();
+            break;
+        case '/finish':
+            echo 'sent';
+            fastcgi_finish_request();
+            usleep(1_500_000);
+            echo 'dropped';
             break;
         default:
             header('Content-Type: application/json');

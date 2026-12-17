@@ -11,7 +11,7 @@ A workspace: `Cargo.toml` at the root only declares it.
 
 | Path | What it does |
 | --- | --- |
-| `crates/hyperphp-sapi` | The SAPI, without hyper, tower or tokio. `engine.rs` (startup, php.ini, one engine per process), `sapi.rs` (callbacks, through `SG(server_context)`), `request.rs` (`Job`, body, `ResponseWriter`, `Link`), `worker.rs` (`JobSource`, the request loop and worker mode), `module.rs` (`hyperphp_handle_request()`), `signals.rs` (PHP timers), `threads.rs` (`threads` feature: `ThreadPool`). |
+| `crates/hyperphp-sapi` | The SAPI, without hyper, tower or tokio. `engine.rs` (startup, php.ini, one engine per process), `sapi.rs` (callbacks, through `SG(server_context)`), `request.rs` (`Job`, body, `ResponseWriter`, `Link`), `worker.rs` (`JobSource`, the request loop and worker mode), `lifecycle.rs` (the start and end of a worker request, the script opened as php-fpm, the client gone, the body cut short), `env.rs` (environment snapshot for `$_SERVER`, `putenv()` per thread, interned strings), `module.rs` (`hyperphp_handle_request()`, `fastcgi_finish_request()`, `getallheaders()`...), `hyperphp.c` and `ffi.rs` (the C helpers), `signals.rs` (PHP timers), `threads.rs` (`threads` feature: `ThreadPool`). |
 | `crates/hyperphp-process` | The worker processes. `pool.rs`: the master side (`ProcessPool`, one `IoThread` state per lane: its own IO threads, or the threads of the program that attach, as the binary's HTTP threads) and the worker side (`WorkerJobs`, `WorkerLink`). `shm.rs`: shared memory and the table of request states. `zygote.rs`: `run_zygote_if_needed`, the process that starts PHP once and forks the workers. `ipc.rs`: the frames between a worker and an IO thread, and the configuration the zygote gets. |
 | `crates/hyperphp-tower` | The library API: `Pool` (threads or processes, `threads` and `process` features), `PhpLayer`/`PhpService`, `ResolveScript`, `PhpScript`, `FrontController`. `request.rs`: `$_SERVER`, the request body, the response. `examples/axum.rs`, `tests/layer.rs` (custom `main`: the zygote needs `run_zygote_if_needed` first). |
 | `crates/hyperphp` | The binary. `main.rs` (options, mode, signals, pool, layer), `server/` (the accept thread, and the HTTP threads: a tokio current-thread runtime and a `LocalSet` each, hyper-util `auto`, HTTP/1.1 and h2c), `resolve.rs` (routing as nginx: `PATH_INFO`, index, fallback, worker script), `files.rs` (tower-http `ServeDir`, 403 outside of the root). |
@@ -41,10 +41,12 @@ Breaking one of these does not always fail a test at once. Keep them in mind for
   - PHP takes a short `read_post` for the end of the body: `RequestBody::read` fills the buffer
     whole.
   - `exit()` in worker mode is an unwind exit, not a failure (`zend_is_unwind_exit`).
-- **Worker mode** (`php/worker.rs`) resets the request state between two
-  `hyperphp_handle_request()` calls by hand: the output layers, the SAPI, the INI entries the
-  request changed (`restore_ini`), and the time limit. A new kind of request state needs the
-  same reset, with a test in `worker_keeps_its_state_and_resets_the_request`.
+- **Worker mode** (`worker.rs`, `lifecycle.rs`) ends each request as soon as its handler returns,
+  by hand: output layers, session, superglobals, request body, uploads, `putenv()`, the modules
+  in `RELOADED_MODULES`, the INI entries the request changed (`restore_ini`), and the time limit.
+  Between two requests, the SAPI stays pointed at the last one, with an output layer whose
+  output is logged. A new kind of request state needs the same reset, with a test. FrankenPHP
+  (`frankenphp.c`) fixed most of these first: check it for a new one.
 - **The queue of `process` mode** (`crates/hyperphp-process/src/pool.rs`):
   - A slot of the table is `[generation: 32][worker: 24][flags: 8]`. A request goes
     `FREE → QUEUED`, then either `QUEUED → CLAIMED` (a worker, CAS) or `QUEUED → FREE`
@@ -92,8 +94,11 @@ Breaking one of these does not always fail a test at once. Keep them in mind for
 - The ext-php-rs build bakes in the PHP it found. After a switch to another PHP at the same
   target directory, run `cargo clean -p ext-php-rs`.
 - Zend symbols that ext-php-rs does not bind go in `EXT_PHP_RS_ALLOWED_BINDINGS`
-  (`.cargo/config.toml`). Don't add an `extern "C"` block. A fix that belongs in ext-php-rs goes
-  upstream, then `cargo update -p ext-php-rs` here.
+  (`.cargo/config.toml`), and the code that uses them is Rust. Only what bindings cannot reach
+  goes in `hyperphp-sapi/src/hyperphp.c`, as small helpers declared in `ffi.rs`, the way
+  ext-php-rs has `wrapper.c`: macros (`BG`, `PS`, `GC_ADD_FLAGS`...), structures its headers leave
+  out, a function renamed between PHP versions. A fix that belongs in ext-php-rs goes upstream,
+  then `cargo update -p ext-php-rs` here.
 - A `zval` of ext-php-rs releases its value when it is dropped (`impl Drop for Zval`): never call
   `zval_ptr_dtor` on a Rust `zval` as well.
 

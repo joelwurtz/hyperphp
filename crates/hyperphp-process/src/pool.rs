@@ -36,8 +36,8 @@ use http::StatusCode;
 use hyperphp_sapi::{
     Context, EngineConfig,
     request::{
-        Job, Link, RequestBody, ResponseHead, ResponseStart, ResponseWriter, STREAM_CHANNEL_SIZE, SharedLink,
-        respond_status,
+        BodyChunk, BodyIncomplete, Job, Link, RequestBody, ResponseHead, ResponseStart, ResponseWriter,
+        STREAM_CHANNEL_SIZE, SharedLink, respond_status,
     },
     worker::{JobSource, WorkerOptions},
 };
@@ -603,7 +603,7 @@ struct Pending {
     large: Option<Vec<u8>>,
     /// What did not go with the request.
     buffered: Bytes,
-    rest: Option<flume::Receiver<Bytes>>,
+    rest: Option<flume::Receiver<BodyChunk>>,
     deadline: Instant,
 }
 
@@ -701,7 +701,9 @@ impl IoThread {
             RequestBody::Empty => (Bytes::new(), None),
             RequestBody::Buffered(buffered) => (buffered, None),
             RequestBody::Streaming { buffered, rest } => (buffered, Some(rest)),
-            RequestBody::Remote { .. } => unreachable!("a remote body is only read in a worker process"),
+            RequestBody::Remote { .. } | RequestBody::Incomplete => {
+                unreachable!("a remote or incomplete body is only read in a worker process")
+            }
         };
         let inline = buffered.split_to(buffered.len().min(INLINE_BODY));
         let more = !buffered.is_empty() || rest.is_some();
@@ -826,8 +828,10 @@ impl IoThread {
                     socket.write_all(&write).await
                 }
                 ipc::READ_BODY => {
-                    let chunk = self.next_body(local, generation).await;
-                    ipc::frame(&mut write, ipc::BODY, &chunk);
+                    match self.next_body(local, generation).await {
+                        Ok(chunk) => ipc::frame(&mut write, ipc::BODY, &chunk),
+                        Err(BodyIncomplete) => ipc::frame(&mut write, ipc::BODY_INCOMPLETE, &[]),
+                    }
                     socket.write_all(&write).await
                 }
                 ipc::FULL => {
@@ -902,7 +906,8 @@ impl IoThread {
     }
 
     /// The next chunk of the body of a request, empty at its end.
-    async fn next_body(&self, local: u32, generation: u32) -> Bytes {
+    /// The next chunk of the body of a request, empty at its end.
+    async fn next_body(&self, local: u32, generation: u32) -> BodyChunk {
         let Some((buffered, rest)) = self.with_pending(local, generation, |p| {
             if p.buffered.is_empty() {
                 (Bytes::new(), p.rest.take())
@@ -910,17 +915,18 @@ impl IoThread {
                 (std::mem::take(&mut p.buffered), None)
             }
         }) else {
-            return Bytes::new();
+            return Ok(Bytes::new());
         };
         if !buffered.is_empty() {
-            return buffered;
+            return Ok(buffered);
         }
         let Some(rest) = rest else {
-            return Bytes::new();
+            return Ok(Bytes::new());
         };
 
         let mut chunk = Bytes::new();
         while let Ok(next) = rest.recv_async().await {
+            let next = next?;
             if !next.is_empty() {
                 chunk = next;
                 break;
@@ -929,7 +935,7 @@ impl IoThread {
         if !chunk.is_empty() {
             self.with_pending(local, generation, |p| p.rest = Some(rest));
         }
-        chunk
+        Ok(chunk)
     }
 
     /// Ends the requests `worker` was running on this thread.
@@ -1230,16 +1236,16 @@ impl Link for WorkerLink {
         self.send(ipc::END, &[])
     }
 
-    fn read_body(&mut self) -> Option<Bytes> {
+    fn read_body(&mut self) -> Result<Bytes, BodyIncomplete> {
         if !self.open {
-            return None;
+            return Ok(Bytes::new());
         }
         let header = self.header();
-        let conn = self.conn().ok()?;
-        conn.send(ipc::READ_BODY, &[&header]).ok()?;
-        match conn.recv().ok()? {
-            (ipc::BODY, chunk) => Some(Bytes::from(chunk)),
-            _ => None,
+        let conn = self.conn().map_err(|_| BodyIncomplete)?;
+        conn.send(ipc::READ_BODY, &[&header]).map_err(|_| BodyIncomplete)?;
+        match conn.recv().map_err(|_| BodyIncomplete)? {
+            (ipc::BODY, chunk) => Ok(Bytes::from(chunk)),
+            _ => Err(BodyIncomplete),
         }
     }
 

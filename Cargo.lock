@@ -960,6 +960,7 @@ name = "hyperphp-sapi"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "cc",
  "ext-php-rs",
  "ext-php-rs-build",
  "flume",
@@ -1648,6 +1649,7 @@ dependencies = [
  "hyper-util",
  "js-sys",
  "log",
+ "mime_guess",
  "percent-encoding",
  "pin-project-lite",
  "serde",

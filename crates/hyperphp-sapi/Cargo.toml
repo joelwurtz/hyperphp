@@ -25,3 +25,4 @@ tracing.workspace = true
 
 [build-dependencies]
 ext-php-rs-build.workspace = true
+cc = "1"

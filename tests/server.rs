@@ -840,3 +840,306 @@ fn process_queue_with_large_requests_is_shared_between_clients() {
     // 16 clients with 64 KiB of headers on 4 HTTP threads: more than the shared memory of a request.
     fairness("process", &["--workers", "2", "--io-threads", "4"], 64 * 1024);
 }
+
+/// A file of the temporary directory, unique to this test process and `name`.
+fn temp_file(name: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!("hyperphp-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    path
+}
+
+#[test]
+fn worker_ends_the_session_with_its_request() {
+    for mode in modes() {
+        let server = Server::start(mode, &worker_args("2"));
+        let client = Client::builder().timeout(Duration::from_secs(5)).build().unwrap();
+
+        let first = client.get(server.url("/session")).send().unwrap();
+        let cookie = first.headers()["set-cookie"]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let first: serde_json::Value = first.json().unwrap();
+        assert_eq!(first["n"], 1, "{mode}");
+
+        // A client without a cookie gets a session of its own, not the one of the last request.
+        for _ in 0..4 {
+            let other: serde_json::Value = client.get(server.url("/session")).send().unwrap().json().unwrap();
+            assert_ne!(other["id"], first["id"], "{mode}: the session of another client");
+            assert_eq!(other["n"], 1, "{mode}");
+        }
+
+        // The session was written and its lock released: the other worker reads it at once.
+        for n in 2..6 {
+            let again: serde_json::Value = client
+                .get(server.url("/session"))
+                .header("Cookie", &cookie)
+                .send()
+                .unwrap()
+                .json()
+                .unwrap();
+            assert_eq!(again["id"], first["id"], "{mode}");
+            assert_eq!(again["n"], n, "{mode}");
+        }
+    }
+}
+
+#[test]
+fn worker_closes_the_body_and_the_uploads_of_a_request() {
+    for mode in modes() {
+        let server = Server::start(mode, &worker_args("1"));
+        let body = vec![b'a'; 300_000];
+
+        let post = || {
+            client()
+                .post(server.url("/fds"))
+                .body(body.clone())
+                .send()
+                .unwrap()
+                .text()
+                .unwrap()
+        };
+        post();
+        let before: usize = post().parse().unwrap();
+        for _ in 0..20 {
+            post();
+        }
+        let after: usize = post().parse().unwrap();
+        assert_eq!(after, before, "{mode}: a file stays open per request body");
+
+        let form = reqwest::blocking::multipart::Form::new().part(
+            "upload",
+            reqwest::blocking::multipart::Part::bytes(b"hello".to_vec()).file_name("a.txt"),
+        );
+        let files = client()
+            .post(server.url("/files"))
+            .multipart(form)
+            .send()
+            .unwrap()
+            .text()
+            .unwrap();
+        assert_eq!(files, r#"["upload"]"#, "{mode}");
+        assert_eq!(
+            server.get("/files").text().unwrap(),
+            "[]",
+            "{mode}: $_FILES of the previous request"
+        );
+    }
+}
+
+#[test]
+fn worker_errors_of_the_request_do_not_reach_the_error_handler_of_the_script() {
+    for mode in modes() {
+        let server = Server::start(mode, &worker_args("1"));
+        let query = (0..1100).map(|i| format!("v{i}=1")).collect::<Vec<_>>().join("&");
+
+        // More variables than `max_input_vars`: PHP warns while it parses them, before the script
+        // runs, and the handler of the script turns warnings into exceptions.
+        let response = server.get(&format!("/vars?{query}"));
+        assert_eq!(response.status(), 200, "{mode}");
+        // PHP shows the warning, as php-fpm does without a php.ini.
+        let text = response.text().unwrap();
+        assert!(
+            text.contains("Input variables exceeded 1000") && text.ends_with("1000"),
+            "{mode}: {text}"
+        );
+        assert!(
+            server.log().contains("worker booted at /"),
+            "{mode}: REQUEST_URI while it boots"
+        );
+    }
+}
+
+#[test]
+fn worker_requests_start_their_output_as_php() {
+    for mode in modes() {
+        let mut args = worker_args("1");
+        args.extend(["-d", "output_buffering=4096"]);
+        let server = Server::start(mode, &args);
+
+        let response = server.get("/late-header");
+        assert_eq!(response.headers()["x-late"], "1", "{mode}: output_buffering");
+        assert!(
+            response.headers()["x-powered-by"].to_str().unwrap().starts_with("PHP/"),
+            "{mode}"
+        );
+    }
+}
+
+#[test]
+fn putenv_ends_with_its_request() {
+    for mode in modes() {
+        let server = Server::start(mode, &worker_args("1"));
+        assert_eq!(server.get("/putenv").text().unwrap(), "false", "{mode}");
+        assert_eq!(server.get("/putenv").text().unwrap(), "false", "{mode}: worker");
+
+        let server = Server::start(mode, &["--workers", "1"]);
+        assert_eq!(server.json("/putenv.php")["before"], false, "{mode}");
+        assert_eq!(server.json("/putenv.php")["before"], false, "{mode}: classic");
+    }
+}
+
+#[test]
+fn putenv_stays_in_its_thread() {
+    if !is_zts() {
+        return;
+    }
+    let server = Server::start("threads", &["--workers", "2"]);
+    let slow = std::thread::scope(|scope| {
+        let slow = scope.spawn(|| server.json("/putenv.php?v=secret&us=500000"));
+        std::thread::sleep(Duration::from_millis(150));
+        let other = server.json("/putenv.php?v=other");
+        assert_eq!(other["before"], false, "a variable of another thread");
+        slow.join().unwrap()
+    });
+    assert_eq!(slow["after"], "secret");
+}
+
+#[test]
+fn client_gone_ends_the_script() {
+    for mode in modes() {
+        let server = Server::start(mode, &["--workers", "1"]);
+        let file = temp_file(&format!("abort-{mode}"));
+
+        let mut stream = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+        write!(
+            stream,
+            "GET /abort.php?file={} HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            file.display()
+        )
+        .unwrap();
+        let mut buf = [0; 1024];
+        stream.read_exact(&mut buf).unwrap();
+        drop(stream);
+
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(!file.exists(), "{mode}: the script ran to its end");
+    }
+}
+
+#[test]
+fn incomplete_body_is_not_taken_for_the_whole() {
+    for mode in modes() {
+        let server = Server::start(mode, &["--workers", "1"]);
+        let file = temp_file(&format!("input-{mode}"));
+
+        let mut stream = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+        write!(
+            stream,
+            "POST /input.php?file={} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2000000\r\n\r\n",
+            file.display()
+        )
+        .unwrap();
+        stream.write_all(&vec![b'a'; 1_500_000]).unwrap();
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !file.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap_or_default(),
+            "Request body incomplete",
+            "{mode}"
+        );
+        let _ = std::fs::remove_file(&file);
+    }
+}
+
+#[test]
+fn server_variables_have_the_environment() {
+    for mode in modes() {
+        let server = Server::start(mode, &["--workers", "1"]);
+        assert_eq!(server.get("/env.php").text().unwrap(), "yes", "{mode}");
+    }
+}
+
+#[test]
+fn request_and_response_headers_functions() {
+    for mode in modes() {
+        let server = Server::start(mode, &["--workers", "1"]);
+        let headers: serde_json::Value = client()
+            .post(server.url("/headers.php"))
+            .header("X-Request-Id", "abc")
+            .header("Content-Type", "text/plain")
+            .body("x")
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+
+        assert_eq!(headers["all"]["X-Request-Id"], "abc", "{mode}");
+        assert_eq!(headers["all"]["Content-Type"], "text/plain");
+        assert_eq!(headers["all"]["Content-Length"], "1");
+        assert_eq!(headers["all"], headers["apache"]);
+        assert_eq!(headers["response"]["X-Answer"], "42");
+    }
+}
+
+#[test]
+fn fastcgi_finish_request_sends_the_response() {
+    for mode in modes() {
+        let server = Server::start(mode, &["--workers", "1"]);
+        let start = Instant::now();
+        assert_eq!(server.get("/finish.php").text().unwrap(), "sent", "{mode}");
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "{mode}: {:?}",
+            start.elapsed()
+        );
+
+        let server = Server::start(mode, &worker_args("1"));
+        let start = Instant::now();
+        assert_eq!(server.get("/finish").text().unwrap(), "sent", "{mode}");
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "{mode}: worker {:?}",
+            start.elapsed()
+        );
+    }
+}
+
+#[test]
+fn worker_does_not_keep_the_names_clients_send() {
+    for mode in modes() {
+        // Without OPcache, which interns the strings itself.
+        let server = Server::start(mode, &worker_args("1"));
+        let send = |round: usize| {
+            let query = (0..900)
+                .map(|i| format!("n{round}x{i}=1"))
+                .collect::<Vec<_>>()
+                .join("&");
+            server.get(&format!("/vars?{query}")).text().unwrap();
+        };
+        send(0);
+        let before: i64 = server.get("/memory").text().unwrap().parse().unwrap();
+        for round in 1..20 {
+            send(round);
+        }
+        let after: i64 = server.get("/memory").text().unwrap().parse().unwrap();
+        assert!(after - before < 100_000, "{mode}: {} bytes more", after - before);
+    }
+}
+
+#[test]
+fn unreadable_script_is_forbidden() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = std::env::temp_dir().join(format!("hyperphp-locked-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let script = root.join("locked.php");
+    std::fs::write(&script, "<?php echo 'secret';").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    for mode in modes() {
+        let server = Server::start_in(&root, mode, &["--workers", "1"]);
+        let response = server.get("/locked.php");
+        assert_eq!(response.status(), 403, "{mode}");
+        assert_eq!(response.text().unwrap(), "Access denied.\n");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}

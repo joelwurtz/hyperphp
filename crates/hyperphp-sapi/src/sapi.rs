@@ -2,6 +2,7 @@
 //! points to the [`Context`] of that request.
 
 use std::{
+    cell::Cell,
     ffi::{CStr, c_char, c_int, c_void},
     io::Write,
 };
@@ -46,9 +47,22 @@ pub fn build_module() -> ext_php_rs::error::Result<SapiModule> {
         .build()
 }
 
+thread_local! {
+    /// PHP starts the request on this thread: it reads the body itself, not the script.
+    static STARTING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `start`, a start of request: PHP reads the body (form data), the script does not.
+pub(crate) fn starting<T>(start: impl FnOnce() -> T) -> T {
+    STARTING.set(true);
+    let result = start();
+    STARTING.set(false);
+    result
+}
+
 /// The context of the request running on this thread, `None` outside of a request (module
 /// startup).
-fn context<'a>() -> Option<&'a mut Context> {
+pub(crate) fn context<'a>() -> Option<&'a mut Context> {
     // SAFETY: `SG` is the SAPI globals of this thread. `server_context` is null, or points to the
     // `Context` that the worker owns until it resets the pointer, after the request
     // ended. PHP calls the callbacks one at a time on this thread, so the reference is unique.
@@ -66,12 +80,23 @@ extern "C" fn ub_write(str: *const c_char, len: usize) -> usize {
     // SAFETY: PHP passes `len` readable bytes.
     let data = unsafe { std::slice::from_raw_parts(str.cast::<u8>(), len) };
 
-    match context() {
-        Some(context) => context.writer.write(data),
+    let aborted = match context() {
+        Some(context) => {
+            let was_aborted = context.writer.is_aborted();
+            context.writer.write(data);
+            !was_aborted && context.writer.is_aborted()
+        }
         // Startup errors with `display_startup_errors`.
         None => {
             let _ = std::io::stderr().write_all(data);
+            false
         }
+    };
+
+    if aborted {
+        // SAFETY: during a request on this thread. It may jump out (`zend_bailout`): nothing of
+        // this frame needs a destructor any more.
+        unsafe { crate::lifecycle::handle_aborted_connection() };
     }
 
     len
@@ -89,7 +114,14 @@ extern "C" fn flush(_server_context: *mut c_void) {
         unsafe { sapi_send_headers() };
     }
 
+    let was_aborted = context.writer.is_aborted();
     context.writer.flush();
+
+    if !was_aborted && context.writer.is_aborted() {
+        // SAFETY: during a request on this thread. It may jump out (`zend_bailout`): nothing of
+        // this frame needs a destructor any more.
+        unsafe { crate::lifecycle::handle_aborted_connection() };
+    }
 }
 
 extern "C" fn send_headers(headers: *mut sapi_headers_struct) -> c_int {
@@ -138,7 +170,7 @@ fn reason_phrase(line: &[u8], status: StatusCode) -> Option<bytes::Bytes> {
     (code == status.as_str().as_bytes() && !reason.is_empty()).then(|| bytes::Bytes::copy_from_slice(reason))
 }
 
-fn parse_header(header: &sapi_header_struct) -> Option<(HeaderName, HeaderValue)> {
+pub(crate) fn parse_header(header: &sapi_header_struct) -> Option<(HeaderName, HeaderValue)> {
     if header.header.is_null() {
         return None;
     }
@@ -166,7 +198,16 @@ extern "C" fn read_post(buffer: *mut c_char, len: usize) -> usize {
     // SAFETY: PHP passes a buffer of `len` writable bytes.
     let out = unsafe { std::slice::from_raw_parts_mut(buffer.cast::<u8>(), len) };
 
-    context.body.read(out)
+    let read = context.body.read(out);
+
+    if context.body.is_incomplete() {
+        // SAFETY: during a request on this thread. When PHP reads the body to start the request,
+        // the worker answers 400 afterwards; when the script reads it, it gets an exception.
+        unsafe { crate::lifecycle::body_incomplete(!STARTING.get()) };
+        return 0;
+    }
+
+    read
 }
 
 extern "C" fn read_cookies() -> *mut c_char {
@@ -180,6 +221,10 @@ extern "C" fn register_server_variables(track_vars: *mut Zval) {
     let Some(context) = context() else {
         return;
     };
+
+    // The environment of the process first, as the CLI: the request wins.
+    // SAFETY: `track_vars` is the array PHP passed.
+    unsafe { crate::env::import(track_vars.cast()) };
 
     for (name, value) in context.server_vars.iter() {
         // SAFETY: `name` is NUL terminated, `value` has `value.len()` bytes and `track_vars` is
@@ -195,14 +240,20 @@ extern "C" fn register_server_variables(track_vars: *mut Zval) {
     }
 }
 
-extern "C" fn log_message(message: *const c_char, _syslog_type: c_int) {
+extern "C" fn log_message(message: *const c_char, syslog_type: c_int) {
     if message.is_null() {
         return;
     }
 
     // SAFETY: PHP passes a NUL terminated message.
-    let message = unsafe { CStr::from_ptr(message) };
-    tracing::warn!(target: "php", "{}", message.to_string_lossy());
+    let message = unsafe { CStr::from_ptr(message) }.to_string_lossy();
+    // The syslog level of the error: `LOG_ERR` for an error, `LOG_NOTICE` for a notice...
+    match syslog_type {
+        ..=3 => tracing::error!(target: "php", "{message}"),
+        4 => tracing::warn!(target: "php", "{message}"),
+        5 | 6 => tracing::info!(target: "php", "{message}"),
+        _ => tracing::debug!(target: "php", "{message}"),
+    }
 }
 
 extern "C" fn get_request_time(time: *mut f64) -> c_int {

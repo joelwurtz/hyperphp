@@ -86,6 +86,7 @@ impl Engine {
             if php_module_startup(&raw mut *module, crate::module::entry()) != ZEND_RESULT_CODE_SUCCESS {
                 return Err(EngineError::Startup);
             }
+            crate::env::startup(ext_php_rs::PHP_ZTS);
         }
 
         Ok(Self { module, ini_entries })

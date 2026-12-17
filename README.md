@@ -96,8 +96,13 @@ while (hyperphp_handle_request($handler)) {
 
 - `hyperphp_handle_request()` waits for a request, runs the handler and sends the response. It
   returns `false` when the server stops. The waiting time does not count in `max_execution_time`.
-- Headers, status, output buffers and superglobals start fresh for each request. The variables,
-  objects and static properties of the script stay.
+- The request ends as soon as the handler returns: its response is sent, its session written and
+  closed, its body and uploaded files freed, its superglobals emptied. The next one starts fresh:
+  headers, status, output buffers (`output_buffering`, `X-Powered-By`), superglobals, session,
+  `putenv()`. The variables, objects and static properties of the script stay.
+- PHP parses each request with its own error handler: one the script set (a framework turning
+  warnings into exceptions) does not run for the errors of a client, as too many input variables.
+- A client that goes away does not stop the handler: the worker serves the next request.
 - When the handler throws or hits a fatal error, PHP writes the error into the response, as for a
   script, and the script ends. hyperphp starts it again. A script that catches the exception goes
   on, and its next call sends the response.
@@ -117,6 +122,16 @@ while (hyperphp_handle_request($handler)) {
   HTTP/1.1 status line.
 - `$_SERVER` follows php-fpm behind nginx: `SCRIPT_NAME`, `PATH_INFO`, `PHP_SELF`,
   `DOCUMENT_ROOT`, `REMOTE_ADDR`, `HTTP_*` (without `HTTP_PROXY`, httpoxy), `PHP_AUTH_*`, …
+  It also has the environment of the server when it started, as with the CLI: the request wins.
+- `fastcgi_finish_request()` sends the response and lets the script go on, as with php-fpm.
+  `getallheaders()`, `apache_request_headers()` and `apache_response_headers()` give the headers.
+- A client that goes away ends the script, unless it calls `ignore_user_abort(true)`, as with
+  php-fpm. A request body that ends before its `content-length` makes `php://input` throw a
+  `RuntimeException`. When PHP reads it itself (form data), the request gets a 400.
+- A script that cannot be read answers 403, one that does not exist 404, as with php-fpm.
+- With a thread safe PHP, `putenv()` only changes what `getenv()` returns in its thread, for its
+  request: the threads share the environment of the process, and `setenv` races with them. The
+  commands the script runs do not see the change.
 - Routing: `/a.php/b` runs `a.php` with `PATH_INFO=/b`. A directory runs its `--index`. Other
   existing files are served as static files. Everything else goes to `--fallback` (`index.php`,
   empty for a 404).

@@ -9,7 +9,9 @@ use bytes::{Buf, Bytes, BytesMut};
 use http::{HeaderMap, Method, Response, StatusCode, Version, header, request::Parts};
 use http_body::Body;
 use http_body_util::BodyExt;
-use hyperphp_sapi::request::{Job, RequestBody, RequestInfo, ResponseStart, ServerVars, respond_channel};
+use hyperphp_sapi::request::{
+    BodyIncomplete, Job, RequestBody, RequestInfo, ResponseStart, ServerVars, respond_channel,
+};
 
 use crate::{PhpScript, body::PhpBody};
 
@@ -114,20 +116,34 @@ fn server_vars(parts: &Parts, script: &PhpScript) -> ServerVars {
         vars.push(b"HTTPS", b"on");
     }
 
-    if let Some(peer) = script.remote_addr {
-        vars.push(b"REMOTE_ADDR", peer.ip().to_string().as_bytes());
-        vars.push(b"REMOTE_PORT", peer.port().to_string().as_bytes());
-    }
-    if let Some(local) = script.local_addr {
-        vars.push(b"SERVER_ADDR", local.ip().to_string().as_bytes());
-        vars.push(b"SERVER_PORT", local.port().to_string().as_bytes());
-    }
-
     let host = parts
         .headers
         .get(header::HOST)
         .and_then(|h| h.to_str().ok())
         .or_else(|| uri.authority().map(|a| a.as_str()));
+
+    // Without a socket address (a unix socket), applications still read them: empty, and the port
+    // of the host or of the scheme, as nginx gives them.
+    match script.remote_addr {
+        Some(peer) => {
+            vars.push(b"REMOTE_ADDR", peer.ip().to_string().as_bytes());
+            vars.push(b"REMOTE_PORT", peer.port().to_string().as_bytes());
+        }
+        None => vars.push(b"REMOTE_ADDR", b""),
+    }
+    match script.local_addr {
+        Some(local) => {
+            vars.push(b"SERVER_ADDR", local.ip().to_string().as_bytes());
+            vars.push(b"SERVER_PORT", local.port().to_string().as_bytes());
+        }
+        None => {
+            let port = host
+                .and_then(host_port)
+                .unwrap_or(if script.https { "443" } else { "80" });
+            vars.push(b"SERVER_PORT", port.as_bytes());
+        }
+    }
+
     if let Some(host) = host {
         vars.push(b"SERVER_NAME", strip_port(host).as_bytes());
         // HTTP/2 requests carry the host in `:authority`.
@@ -248,6 +264,18 @@ fn protocol(version: Version) -> &'static str {
     }
 }
 
+/// The port of `host`, `example.com:8080` or `[::1]:8080`.
+fn host_port(host: &str) -> Option<&str> {
+    let after = match host.strip_prefix('[') {
+        Some(rest) => rest.split_once(']')?.1,
+        None => host,
+    };
+    after
+        .rsplit_once(':')
+        .map(|(_, port)| port)
+        .filter(|port| !port.is_empty())
+}
+
 fn strip_port(host: &str) -> &str {
     if host.starts_with('[') {
         return host.split_once(']').map_or(host, |(ip, _)| &host[..=ip.len()]);
@@ -319,11 +347,15 @@ where
     tokio::spawn(async move {
         while let Some(frame) = body.frame().await {
             let Ok(frame) = frame else {
-                // PHP sees the body end early.
+                // The client went away, or sent less than its `content-length`.
+                let _ = sender.send_async(Err(BodyIncomplete)).await;
                 return;
             };
             if let Ok(mut data) = frame.into_data()
-                && sender.send_async(data.copy_to_bytes(data.remaining())).await.is_err()
+                && sender
+                    .send_async(Ok(data.copy_to_bytes(data.remaining())))
+                    .await
+                    .is_err()
             {
                 return;
             }
@@ -343,6 +375,33 @@ mod tests {
         assert_eq!(strip_port("example.com:8080"), "example.com");
         assert_eq!(strip_port("[::1]:8080"), "[::1]");
         assert_eq!(strip_port("[::1]"), "[::1]");
+        assert_eq!(host_port("example.com:8080"), Some("8080"));
+        assert_eq!(host_port("example.com"), None);
+        assert_eq!(host_port("[::1]:8080"), Some("8080"));
+        assert_eq!(host_port("[::1]"), None);
+    }
+
+    #[test]
+    fn server_vars_without_socket_addresses() {
+        let vars = |host: &str, https: bool| {
+            let (parts, ()) = http::Request::builder()
+                .uri("/")
+                .header("host", host)
+                .body(())
+                .unwrap()
+                .into_parts();
+            let script = PhpScript::new("/srv", "/srv/index.php", "/index.php").with_https(https);
+            server_vars(&parts, &script)
+                .iter()
+                .map(|(name, value)| (String::from_utf8_lossy(name).into_owned(), value.to_vec()))
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+
+        let plain = vars("example.com", false);
+        assert_eq!(plain["REMOTE_ADDR\0"], b"");
+        assert_eq!(plain["SERVER_PORT\0"], b"80");
+        assert_eq!(vars("example.com", true)["SERVER_PORT\0"], b"443");
+        assert_eq!(vars("example.com:8080", false)["SERVER_PORT\0"], b"8080");
     }
 
     #[test]
