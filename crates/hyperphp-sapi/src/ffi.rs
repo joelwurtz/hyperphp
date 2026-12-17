@@ -14,4 +14,7 @@ unsafe extern "C" {
     pub fn hyperphp_stream_truncate(stream: *mut php_stream, size: usize);
     /// A string for the life of the process, shared by the threads.
     pub fn hyperphp_persistent_string(str: *const c_char, len: usize) -> *mut zend_string;
+    /// Sends what PHP writes to `php://stderr` to `write`, instead of the stderr of the process.
+    /// Once PHP started, before a thread runs PHP.
+    pub fn hyperphp_capture_stderr(write: unsafe extern "C" fn(buf: *const c_char, len: usize));
 }

@@ -260,6 +260,8 @@ pub struct ProcessPoolConfig {
     pub options: WorkerOptions,
     /// Requests a worker serves before it is replaced (0: never).
     pub max_requests: u64,
+    /// Each worker process exports its logs with OTLP (`otel` feature, [`otel::log_layer`](crate::otel::log_layer)).
+    pub export_logs: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -362,6 +364,7 @@ impl ProcessPool {
                 engine: config.engine,
                 options: config.options,
                 max_requests: config.max_requests,
+                export_logs: config.export_logs,
             },
             wake,
             reload: AtomicBool::new(false),

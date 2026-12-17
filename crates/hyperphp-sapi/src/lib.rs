@@ -24,6 +24,7 @@ pub mod engine;
 mod env;
 mod ffi;
 mod lifecycle;
+mod log;
 mod module;
 pub mod request;
 mod sapi;
@@ -37,6 +38,9 @@ mod trace {
         f()
     }
     pub(crate) fn finish() {}
+    pub(crate) fn in_request(f: impl FnOnce()) {
+        f();
+    }
 }
 #[cfg(feature = "threads")]
 pub mod threads;

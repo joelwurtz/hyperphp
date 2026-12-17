@@ -61,6 +61,7 @@ pub struct PoolBuilder {
     io_threads: usize,
     attached_threads: usize,
     queue_size: usize,
+    export_logs: bool,
 }
 
 impl Default for PoolBuilder {
@@ -74,6 +75,7 @@ impl Default for PoolBuilder {
             io_threads: cpus.div_ceil(4),
             attached_threads: 0,
             queue_size: 1024,
+            export_logs: false,
         }
     }
 }
@@ -166,6 +168,16 @@ impl PoolBuilder {
         self
     }
 
+    /// Exports the logs of the worker processes with OTLP (`otel` feature): each one installs the
+    /// exporter of [`otel::install_logs`](crate::otel::install_logs), and its subscriber needs
+    /// [`otel::log_layer`](crate::otel::log_layer). PHP threads log through the subscriber of
+    /// this process.
+    #[cfg(feature = "otel")]
+    pub fn export_logs(mut self) -> Self {
+        self.export_logs = true;
+        self
+    }
+
     /// Starts PHP and its threads in this process. PHP must be thread safe (ZTS).
     #[cfg(feature = "threads")]
     pub fn start_threads(self) -> Result<Pool, PoolError> {
@@ -187,6 +199,7 @@ impl PoolBuilder {
             engine: self.engine,
             options,
             max_requests: self.max_requests,
+            export_logs: self.export_logs,
         })?;
         Ok(Pool(Arc::new(Backend::Process(pool)), traced))
     }

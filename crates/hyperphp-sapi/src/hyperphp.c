@@ -5,6 +5,7 @@
 
 #include "php.h"
 #include "ext/standard/basic_functions.h"
+#include "ext/standard/php_fopen_wrappers.h"
 #include "ext/standard/url_scanner_ex.h"
 #include "zend_smart_str.h"
 #ifdef HAVE_PHP_SESSION
@@ -104,4 +105,54 @@ zend_string *hyperphp_persistent_string(const char *str, size_t len) {
   zend_string_hash_val(string);
   GC_ADD_FLAGS(string, IS_STR_INTERNED);
   return string;
+}
+
+/* php://stderr goes to `stderr_write`, the other php:// streams to the wrapper of PHP. Stream ops
+ * and the STREAMS_DC arguments of debug builds are macros and structures of PHP. */
+static void (*stderr_write)(const char *buf, size_t len);
+
+static ssize_t stderr_stream_write(php_stream *stream, const char *buf, size_t count) {
+  stderr_write(buf, count);
+  return (ssize_t)count;
+}
+
+static ssize_t stderr_stream_read(php_stream *stream, char *buf, size_t count) {
+  return -1;
+}
+
+static int stderr_stream_close(php_stream *stream, int close_handle) {
+  return 0;
+}
+
+static int stderr_stream_flush(php_stream *stream) {
+  return 0;
+}
+
+static const php_stream_ops stderr_stream_ops = {
+  stderr_stream_write, stderr_stream_read, stderr_stream_close, stderr_stream_flush,
+  "hyperphp stderr", NULL, NULL, NULL, NULL,
+};
+
+static php_stream *php_stream_opener(php_stream_wrapper *wrapper, const char *path, const char *mode,
+                                     int options, zend_string **opened_path,
+                                     php_stream_context *context STREAMS_DC) {
+  const char *name = strncasecmp(path, "php://", 6) == 0 ? path + 6 : path;
+  if (strcasecmp(name, "stderr") == 0) {
+    return php_stream_alloc_rel(&stderr_stream_ops, NULL, NULL, mode);
+  }
+  return php_stream_php_wrapper.wops->stream_opener(wrapper, path, mode, options, opened_path,
+                                                    context STREAMS_REL_CC);
+}
+
+static const php_stream_wrapper_ops php_wrapper_ops = {
+  php_stream_opener, NULL, NULL, NULL, NULL, "PHP", NULL, NULL, NULL, NULL, NULL,
+};
+
+static const php_stream_wrapper php_wrapper = {&php_wrapper_ops, NULL, 0};
+
+/* Replaces the php:// wrapper, once PHP started: the standard extension registers it. */
+void hyperphp_capture_stderr(void (*write)(const char *buf, size_t len)) {
+  stderr_write = write;
+  php_unregister_url_stream_wrapper("php");
+  php_register_url_stream_wrapper("php", &php_wrapper);
 }

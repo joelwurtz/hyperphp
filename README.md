@@ -147,7 +147,7 @@ hyperphp [ROOT] [--listen ADDR]... [--mode auto|threads|process] [--workers N]
          [--io-threads N] [--max-requests N] [--queue-size N] [--queue-timeout 30s]
          [--body-buffer-size BYTES] [--fallback index.php] [--index index.php]
          [--worker script.php] [-c php.ini | -n] [-d name=value]... [--metrics-listen ADDR]
-         [--trace [--trace-function NAME]... [--no-default-trace-functions]]
+         [--trace [--trace-function NAME]... [--no-default-trace-functions]] [--export-logs]
          [--shutdown-timeout 30s] [--debug]
 ```
 
@@ -214,6 +214,19 @@ PHP asks once per function whether to trace it: the others cost nothing. Without
 runs without the observer. Each worker process exports its own spans, from a thread of its own;
 under a load above what the collector takes, the exporter drops spans and logs it
 (`OTEL_BSP_MAX_QUEUE_SIZE`, or sample less).
+
+## Logs
+
+What PHP writes to `php://stderr` goes to the stderr of the server as it is: a Monolog
+`StreamHandler` on `php://stderr` logs as in a container. The messages of PHP (`error_log()`,
+warnings, uncaught exceptions) go to the log of the server.
+
+`--export-logs` also exports them with OTLP, with the same variables as the traces
+(`OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` for another endpoint), one record per line, with the logs of
+the server. A record belongs to its request: with `--trace`, it has the trace and the `php` span of
+the request. Its level comes from the line when it has one: Monolog's `app.ERROR:` or JSON
+`"level_name"`, Symfony's `[error]`; a line without one is `INFO`, a PHP error `ERROR`, a warning
+`WARN`.
 
 ## Build
 

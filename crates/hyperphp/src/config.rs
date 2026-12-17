@@ -101,6 +101,12 @@ pub struct Config {
     #[arg(long)]
     pub no_default_trace_functions: bool,
 
+    /// Send the logs with OTLP, as `--trace` does with the traces: what PHP writes to
+    /// `php://stderr` (Monolog) and the errors it logs, linked to the trace of their request, and the
+    /// logs of the server.
+    #[arg(long)]
+    pub export_logs: bool,
+
     /// Time given to in flight requests on a graceful stop.
     #[arg(long, value_parser = parse_duration, default_value = "30s")]
     pub shutdown_timeout: Duration,

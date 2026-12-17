@@ -370,6 +370,7 @@ pub struct ZygoteConfig {
     pub engine: EngineConfig,
     pub options: WorkerOptions,
     pub max_requests: u64,
+    pub export_logs: bool,
 }
 
 pub fn encode_zygote_config(config: &ZygoteConfig) -> Vec<u8> {
@@ -400,6 +401,7 @@ pub fn encode_zygote_config(config: &ZygoteConfig) -> Vec<u8> {
         None => e.u8(0),
     }
     e.0.extend_from_slice(&config.max_requests.to_le_bytes());
+    e.u8(u8::from(config.export_logs));
     e.0
 }
 
@@ -440,6 +442,7 @@ pub fn decode_zygote_config(data: &[u8]) -> io::Result<ZygoteConfig> {
         }
     };
     let max_requests = u64::from_le_bytes(d.array()?);
+    let export_logs = d.u8()? != 0;
 
     Ok(ZygoteConfig {
         engine: EngineConfig {
@@ -450,6 +453,7 @@ pub fn decode_zygote_config(data: &[u8]) -> io::Result<ZygoteConfig> {
         },
         options: WorkerOptions { script },
         max_requests,
+        export_logs,
     })
 }
 

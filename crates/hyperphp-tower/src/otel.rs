@@ -18,7 +18,7 @@ use opentelemetry::{
     trace::{Span, SpanKind, Status, Tracer},
 };
 
-pub use hyperphp_process::otel::install;
+pub use hyperphp_process::otel::{install, install_logs, log_layer};
 pub use hyperphp_sapi::TraceConfig;
 
 use crate::PhpScript;

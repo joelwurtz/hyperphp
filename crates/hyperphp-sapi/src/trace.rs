@@ -169,6 +169,16 @@ pub(crate) fn phase<R>(name: &'static str, f: impl FnOnce() -> R) -> R {
     result
 }
 
+/// Runs `f` in the context of the `php` span of the request of this thread, if its trace is
+/// recorded: the logs it emits belong to the trace.
+pub(crate) fn in_request(f: impl FnOnce()) {
+    let Some(context) = with_trace(|trace| trace.php.clone()) else {
+        return f();
+    };
+    let _guard = context.attach();
+    f();
+}
+
 /// Ends the spans of the request of this thread. The calls still open (a fatal error) end now.
 pub(crate) fn finish() {
     let Some(trace) = TRACE.take() else {

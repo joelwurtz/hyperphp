@@ -234,13 +234,21 @@ fn run(fd: RawFd) -> i32 {
                         unsafe { libc::_exit(1) }
                     }
                 };
-                // Each worker exports its spans: the exporter has a thread, the zygote has none.
+                // Each worker exports its spans and logs: the exporters have a thread, the zygote
+                // has none.
                 #[cfg(feature = "otel")]
                 let tracer = match &config.engine.trace {
                     Some(_) => crate::otel::install()
                         .inspect_err(|err| tracing::error!("cannot export the traces: {err}"))
                         .ok(),
                     None => None,
+                };
+                #[cfg(feature = "otel")]
+                let logger = match config.export_logs {
+                    true => crate::otel::install_logs()
+                        .inspect_err(|err| tracing::error!("cannot export the logs: {err}"))
+                        .ok(),
+                    false => None,
                 };
 
                 worker::work(&jobs, &config.options);
@@ -250,6 +258,10 @@ fn run(fd: RawFd) -> i32 {
                 #[cfg(feature = "otel")]
                 if let Some(tracer) = tracer {
                     let _ = tracer.shutdown();
+                }
+                #[cfg(feature = "otel")]
+                if let Some(logger) = logger {
+                    let _ = logger.shutdown();
                 }
 
                 // SAFETY: ends the child without the destructors of the zygote.

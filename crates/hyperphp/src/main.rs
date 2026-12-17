@@ -13,7 +13,7 @@ use hyperphp_tower::{Mode as PoolMode, PhpLayer, Pool, otel::TraceConfig};
 use nix::sys::signal::Signal;
 use tokio_util::sync::CancellationToken;
 use tower::Layer;
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::{EnvFilter, Layer as _, layer::SubscriberExt, util::SubscriberInitExt};
 
 use crate::{
     config::{Config, Mode},
@@ -28,18 +28,21 @@ fn main() -> ExitCode {
 
     let config = Config::parse();
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env()
-                // The exporter of the traces logs its start in each worker process.
-                .unwrap_or_else(|_| {
-                    EnvFilter::new(if config.debug {
-                        "debug"
-                    } else {
-                        "info,opentelemetry=warn"
-                    })
-                }),
-        )
+    let filter = EnvFilter::try_from_default_env()
+        // The exporters log their start in each worker process.
+        .unwrap_or_else(|_| {
+            EnvFilter::new(if config.debug {
+                "debug"
+            } else {
+                "info,opentelemetry=warn"
+            })
+        })
+        // Written to stderr as PHP wrote them, not again here.
+        .add_directive("php::stderr=off".parse().expect("a valid directive"));
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer().with_filter(filter))
+        // In the worker processes too: each one starts its exporter after the fork.
+        .with(config.export_logs.then(hyperphp_tower::otel::log_layer))
         .init();
 
     // The zygote of the worker processes is this binary started again: it stops here.
@@ -103,6 +106,14 @@ fn main() -> ExitCode {
         Ok(tracer) => tracer,
         Err(err) => {
             tracing::error!("cannot export the traces: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let logger = match config.export_logs.then(hyperphp_tower::otel::install_logs).transpose() {
+        Ok(logger) => logger,
+        Err(err) => {
+            tracing::error!("cannot export the logs: {err}");
             return ExitCode::FAILURE;
         }
     };
@@ -201,6 +212,9 @@ fn main() -> ExitCode {
     if let Some(tracer) = tracer {
         let _ = tracer.shutdown();
     }
+    if let Some(logger) = logger {
+        let _ = logger.shutdown();
+    }
 
     ExitCode::SUCCESS
 }
@@ -224,6 +238,9 @@ fn start_pool(config: &Config, root: &std::path::Path, mode: PoolMode) -> Result
     }
     if let Some(worker) = &config.worker {
         pool = pool.worker_script(root, worker);
+    }
+    if config.export_logs {
+        pool = pool.export_logs();
     }
     if config.trace {
         let mut trace = TraceConfig::default();

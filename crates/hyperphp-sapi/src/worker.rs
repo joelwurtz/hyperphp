@@ -218,6 +218,7 @@ fn run_request(mut context: Box<Context>) {
     trace::phase("shutdown", || {
         let _ = try_catch(|| unsafe { php_request_shutdown(ptr::null_mut()) });
     });
+    crate::log::flush();
     trace::finish();
     uninstall();
     crate::env::reset();
@@ -320,6 +321,7 @@ fn run_worker_script(jobs: &Arc<dyn JobSource>, script: &WorkerScript) {
         // SAFETY: the script request was started, or failed to start: both need the shut down.
         let _ = try_catch(|| unsafe { php_request_shutdown(ptr::null_mut()) });
         // A request the script ended with a fatal error.
+        crate::log::flush();
         trace::finish();
         uninstall();
         crate::env::reset();
@@ -457,6 +459,7 @@ unsafe fn end_request(state: &mut WorkerState) {
         lifecycle::worker_request_shutdown();
         restore_ini(&mut state.boot_ini);
     });
+    crate::log::flush();
     trace::finish();
     state.active = false;
 }

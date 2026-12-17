@@ -250,12 +250,7 @@ extern "C" fn log_message(message: *const c_char, syslog_type: c_int) {
     // SAFETY: PHP passes a NUL terminated message.
     let message = unsafe { CStr::from_ptr(message) }.to_string_lossy();
     // The syslog level of the error: `LOG_ERR` for an error, `LOG_NOTICE` for a notice...
-    match syslog_type {
-        ..=3 => tracing::error!(target: "php", "{message}"),
-        4 => tracing::warn!(target: "php", "{message}"),
-        5 | 6 => tracing::info!(target: "php", "{message}"),
-        _ => tracing::debug!(target: "php", "{message}"),
-    }
+    crate::log::php_error(&message, syslog_type);
 }
 
 extern "C" fn get_request_time(time: *mut f64) -> c_int {

@@ -8,7 +8,7 @@ publish.workspace = true
 
 [features]
 # OpenTelemetry traces of the PHP requests, exported by each worker process (`hyperphp-sapi/otel`).
-otel = ["hyperphp-sapi/otel", "dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp", "dep:reqwest"]
+otel = ["hyperphp-sapi/otel", "dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp", "dep:opentelemetry-appender-tracing", "dep:tracing-subscriber", "dep:reqwest"]
 
 [dependencies]
 hyperphp-sapi.workspace = true
@@ -20,6 +20,8 @@ nix.workspace = true
 opentelemetry = { workspace = true, optional = true }
 opentelemetry_sdk = { workspace = true, optional = true }
 opentelemetry-otlp = { workspace = true, optional = true }
+opentelemetry-appender-tracing = { workspace = true, optional = true }
+tracing-subscriber = { workspace = true, optional = true }
 # Not used directly: gives the HTTP client of the exporter its TLS.
 reqwest = { workspace = true, optional = true }
 parking_lot.workspace = true

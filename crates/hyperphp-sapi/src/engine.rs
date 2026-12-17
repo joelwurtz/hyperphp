@@ -153,6 +153,7 @@ impl Engine {
                 return Err(EngineError::Startup);
             }
             crate::env::startup(ext_php_rs::PHP_ZTS);
+            crate::log::capture_stderr();
         }
 
         Ok(Self { module, ini_entries })

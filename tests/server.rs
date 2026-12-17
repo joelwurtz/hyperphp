@@ -1266,10 +1266,11 @@ fn unreadable_script_is_forbidden() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// An OTLP collector, over HTTP with JSON: keeps the spans it receives.
+/// An OTLP collector, over HTTP with JSON: keeps the spans and the log records it receives.
 struct Collector {
     port: u16,
     spans: Arc<Mutex<Vec<serde_json::Value>>>,
+    logs: Arc<Mutex<Vec<serde_json::Value>>>,
 }
 
 impl Collector {
@@ -1277,19 +1278,20 @@ impl Collector {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let spans = Arc::new(Mutex::new(Vec::new()));
+        let logs = Arc::new(Mutex::new(Vec::new()));
 
-        let received = spans.clone();
+        let received = (spans.clone(), logs.clone());
         std::thread::spawn(move || {
             for stream in listener.incoming().map_while(Result::ok) {
-                let received = received.clone();
-                std::thread::spawn(move || Self::serve(stream, &received));
+                let (spans, logs) = received.clone();
+                std::thread::spawn(move || Self::serve(stream, &spans, &logs));
             }
         });
 
-        Self { port, spans }
+        Self { port, spans, logs }
     }
 
-    fn serve(stream: TcpStream, spans: &Mutex<Vec<serde_json::Value>>) {
+    fn serve(stream: TcpStream, spans: &Mutex<Vec<serde_json::Value>>, logs: &Mutex<Vec<serde_json::Value>>) {
         let mut reader = BufReader::new(stream.try_clone().unwrap());
         let mut stream = stream;
         loop {
@@ -1313,12 +1315,19 @@ impl Collector {
             reader.read_exact(&mut body).unwrap();
 
             let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            for resource in request["resourceSpans"].as_array().unwrap() {
+            for resource in request["resourceSpans"].as_array().into_iter().flatten() {
                 for scope in resource["scopeSpans"].as_array().unwrap() {
                     spans
                         .lock()
                         .unwrap()
                         .extend(scope["spans"].as_array().unwrap().iter().cloned());
+                }
+            }
+            for resource in request["resourceLogs"].as_array().into_iter().flatten() {
+                for scope in resource["scopeLogs"].as_array().unwrap() {
+                    logs.lock()
+                        .unwrap()
+                        .extend(scope["logRecords"].as_array().unwrap().iter().cloned());
                 }
             }
             stream
@@ -1338,6 +1347,21 @@ impl Collector {
             let spans = self.trace(trace_id);
             if spans.len() >= count || Instant::now() > deadline {
                 return spans;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The log records of `trace_id`, once there are `count` of them.
+    fn wait_logs(&self, trace_id: &str, count: usize) -> Vec<serde_json::Value> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let logs = (self.logs.lock().unwrap().iter())
+                .filter(|log| log["traceId"] == trace_id)
+                .cloned()
+                .collect::<Vec<_>>();
+            if logs.len() >= count || Instant::now() > deadline {
+                return logs;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -1376,6 +1400,7 @@ fn traced_server(mode: &str, collector: &Collector, args: &[&str]) -> Server {
             ("OTEL_EXPORTER_OTLP_ENDPOINT", &endpoint),
             ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json"),
             ("OTEL_BSP_SCHEDULE_DELAY", "50"),
+            ("OTEL_BLRP_SCHEDULE_DELAY", "50"),
         ],
     )
 }
@@ -1483,5 +1508,60 @@ fn traces_of_a_worker_script() {
             let request = spans.iter().find(|s| s["kind"] == 2).unwrap();
             assert_eq!(php["parentSpanId"], request["spanId"], "{mode}");
         }
+    }
+}
+
+#[test]
+fn logs_of_php_belong_to_their_request() {
+    const TRACE: &str = "0af7651916cd43dd8448eb211c80319c";
+
+    for mode in modes() {
+        let collector = Collector::start();
+        let server = traced_server(mode, &collector, &["--export-logs"]);
+
+        let response = client()
+            .get(server.url("/logs.php"))
+            .header("traceparent", format!("00-{TRACE}-b7ad6b7169203331-01"))
+            .send()
+            .unwrap();
+        assert_eq!(response.text().unwrap(), "logged", "{mode}");
+
+        let mut logs = collector.wait_logs(TRACE, 5);
+        logs.sort_by_key(|log| log["observedTimeUnixNano"].as_str().unwrap().parse::<u64>().unwrap());
+        let php = collector.wait(TRACE, 5);
+        let php = span(&php, "php");
+        let records = logs
+            .iter()
+            .map(|log| {
+                assert_eq!(log["spanId"], php["spanId"], "{mode}: in the php span");
+                (
+                    log["severityText"].as_str().unwrap(),
+                    log["body"]["stringValue"].as_str().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            records,
+            [
+                (
+                    "ERROR",
+                    "[2026-12-17T10:00:00+00:00] app.ERROR: payment failed {\"order\":42} []"
+                ),
+                (
+                    "WARN",
+                    r#"{"message":"slow query","level":300,"level_name":"WARNING","channel":"doctrine"}"#
+                ),
+                ("INFO", "written in two parts"),
+                ("ERROR", "[critical] Uncaught PHP Exception"),
+                // The end of the request ends the line.
+                ("INFO", "not ended"),
+            ],
+            "{mode}"
+        );
+
+        // php://stderr goes to the stderr of the server as PHP wrote it, once.
+        let log = server.log();
+        assert_eq!(log.matches("app.ERROR: payment failed").count(), 1, "{mode}: {log}");
+        assert!(log.contains("\nwritten in two parts\n"), "{mode}: {log}");
     }
 }
