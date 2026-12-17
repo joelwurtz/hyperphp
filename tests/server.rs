@@ -1429,9 +1429,10 @@ fn traces_follow_the_request_into_php() {
             assert_eq!(response.text().unwrap(), "handled", "{mode}");
         }
 
-        // The server, queue, php, startup, shutdown, two handles and two functions.
-        let spans = collector.wait(TRACE, 9);
-        assert_eq!(spans.len(), 9, "{mode}: {spans:#?}");
+        // The server, queue, php, startup, shutdown, send response, two handles and two
+        // functions. No body to read.
+        let spans = collector.wait(TRACE, 10);
+        assert_eq!(spans.len(), 10, "{mode}: {spans:#?}");
         assert!(collector.trace(NOT_SAMPLED).is_empty(), "{mode}");
 
         // Named after the route of the main request, not of the sub-request.
@@ -1442,12 +1443,26 @@ fn traces_follow_the_request_into_php() {
         assert_eq!(attribute(request, "http.response.status_code").as_deref(), Some("200"));
         assert_eq!(attribute(request, "url.path").as_deref(), Some("/trace.php"), "{mode}");
         assert_eq!(attribute(request, "url.query").as_deref(), Some("a=1"), "{mode}");
+        assert_eq!(
+            attribute(request, "http.response.body.size").as_deref(),
+            Some("7"),
+            "{mode}"
+        );
 
         let id = |span: &serde_json::Value| span["spanId"].clone();
-        for name in ["queue", "php"] {
+        for name in ["queue", "php", "send response"] {
             assert_eq!(span(&spans, name)["parentSpanId"], id(request), "{mode}: {name}");
         }
         let php = span(&spans, "php");
+        assert_eq!(attribute(php, "hyperphp.worker.mode").as_deref(), Some(mode));
+        // The request not sampled was the first one of the worker.
+        assert_eq!(
+            attribute(php, "hyperphp.worker.requests").as_deref(),
+            Some("2"),
+            "{mode}"
+        );
+        let thread = attribute(php, "thread.name");
+        assert_eq!(thread.as_deref(), (mode == "threads").then_some("php-0"), "{mode}");
         for name in ["startup", "shutdown"] {
             assert_eq!(span(&spans, name)["parentSpanId"], id(php), "{mode}: {name}");
         }
@@ -1492,21 +1507,28 @@ fn traces_of_a_worker_script() {
         let traces = ["0af7651916cd43dd8448eb211c80319c", "4bf92f3577b34da6a3ce929d0e0e4736"];
         for trace in traces {
             let response = client()
-                .get(server.url("/"))
+                .post(server.url("/"))
                 .header("traceparent", format!("00-{trace}-b7ad6b7169203331-01"))
+                .body("a body")
                 .send()
                 .unwrap();
             assert_eq!(response.status(), 200, "{mode}");
         }
 
-        // Each request has its own spans: the server, queue, php, startup, shutdown, json_encode.
-        for trace in traces {
-            let spans = collector.wait(trace, 6);
-            assert_eq!(spans.len(), 6, "{mode}: {spans:#?}");
+        // Each request has its own spans: the server, read body, queue, php, startup, shutdown,
+        // json_encode, send response.
+        for (served, trace) in traces.into_iter().enumerate() {
+            let spans = collector.wait(trace, 8);
+            assert_eq!(spans.len(), 8, "{mode}: {spans:#?}");
             let php = span(&spans, "php");
             assert_eq!(span(&spans, "json_encode")["parentSpanId"], php["spanId"], "{mode}");
             let request = spans.iter().find(|s| s["kind"] == 2).unwrap();
-            assert_eq!(php["parentSpanId"], request["spanId"], "{mode}");
+            for name in ["php", "read body", "send response"] {
+                assert_eq!(span(&spans, name)["parentSpanId"], request["spanId"], "{mode}: {name}");
+            }
+            // Counted since the worker script started.
+            let served = (served + 1).to_string();
+            assert_eq!(attribute(php, "hyperphp.worker.requests"), Some(served), "{mode}");
         }
     }
 }

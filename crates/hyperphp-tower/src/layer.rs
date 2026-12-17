@@ -187,7 +187,17 @@ where
         let trace = None;
 
         Box::pin(async move {
-            let response = php(&pool, options, &parts, &script, body, trace).await;
+            let response = php(
+                &pool,
+                options,
+                &parts,
+                &script,
+                body,
+                trace,
+                #[cfg(feature = "otel")]
+                span.as_ref(),
+            )
+            .await;
 
             #[cfg(feature = "metrics")]
             if let Some(metrics) = &mut metrics {
@@ -204,7 +214,7 @@ where
                 #[cfg(feature = "metrics")]
                 _metrics: metrics,
                 #[cfg(feature = "otel")]
-                _span: span,
+                span,
             };
             Ok(response.map(|body| GuardedBody { body, _guard: guard }.boxed_unsync()))
         })
@@ -217,7 +227,7 @@ struct ResponseGuard {
     #[cfg(feature = "metrics")]
     _metrics: Option<crate::metrics::RequestMetrics>,
     #[cfg(feature = "otel")]
-    _span: Option<crate::otel::RequestSpan>,
+    span: Option<crate::otel::RequestSpan>,
 }
 
 struct GuardedBody {
@@ -230,9 +240,15 @@ impl Body for GuardedBody {
     type Error = BoxError;
 
     fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
-        Pin::new(&mut self.get_mut().body)
-            .poll_frame(cx)
-            .map_err(|never| match never {})
+        let this = self.get_mut();
+        let frame = Pin::new(&mut this.body).poll_frame(cx);
+        #[cfg(feature = "otel")]
+        if let (Poll::Ready(Some(Ok(frame))), Some(span)) = (&frame, &mut this._guard.span)
+            && let Some(data) = frame.data_ref()
+        {
+            span.sent(data.len());
+        }
+        frame.map_err(|never| match never {})
     }
 
     fn is_end_stream(&self) -> bool {
@@ -251,6 +267,7 @@ async fn php<B>(
     script: &crate::PhpScript,
     body: B,
     trace: Option<hyperphp_sapi::request::TraceParent>,
+    #[cfg(feature = "otel")] span: Option<&crate::otel::RequestSpan>,
 ) -> Response<crate::PhpBody>
 where
     B: Body + Send + 'static,
@@ -259,7 +276,14 @@ where
 {
     let deadline = Instant::now() + options.queue_timeout;
 
-    let body = match request::read_body(body, options.body_buffer_size).await {
+    #[cfg(feature = "otel")]
+    let read_from = (!body.is_end_stream()).then(std::time::SystemTime::now);
+    let body = request::read_body(body, options.body_buffer_size).await;
+    #[cfg(feature = "otel")]
+    if let (Some(span), Some(start)) = (span, read_from) {
+        span.body_read(start);
+    }
+    let body = match body {
         Ok(body) => body,
         Err(_) => {
             tracing::debug!("cannot read the request body");

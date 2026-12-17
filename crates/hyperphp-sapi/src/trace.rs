@@ -100,9 +100,9 @@ thread_local! {
     static TRACE: RefCell<Option<RequestTrace>> = const { RefCell::new(None) };
 }
 
-/// Starts the spans of the request about to run on this thread, when its trace is recorded. Ends
-/// the ones of the previous request, if any.
-pub(crate) fn start(info: &RequestInfo) {
+/// Starts the spans of the request about to run on this thread, the `served`-th of its worker,
+/// when its trace is recorded. Ends the ones of the previous request, if any.
+pub(crate) fn start(info: &RequestInfo, served: u64) {
     finish();
     let Some(parent) = &info.trace else {
         return;
@@ -133,10 +133,7 @@ pub(crate) fn start(info: &RequestInfo) {
     let php = tracer
         .span_builder("php")
         .with_start_time(now)
-        .with_attributes([KeyValue::new(
-            "code.file.path",
-            info.script_filename.to_string_lossy().into_owned(),
-        )])
+        .with_attributes(worker_attributes(info, served))
         .start_with_context(&tracer, &parent);
     let php = parent.with_span(php);
 
@@ -146,6 +143,21 @@ pub(crate) fn start(info: &RequestInfo) {
         calls: Vec::new(),
         function_spans: 0,
     }));
+}
+
+/// The attributes of the `php` span: its script, and the worker that runs it. The resource of a
+/// worker process has its pid; the threads of the server share one, their names tell them apart.
+fn worker_attributes(info: &RequestInfo, served: u64) -> Vec<KeyValue> {
+    let in_process = crate::engine::in_worker_process();
+    let mut attributes = vec![
+        KeyValue::new("code.file.path", info.script_filename.to_string_lossy().into_owned()),
+        KeyValue::new("hyperphp.worker.mode", if in_process { "process" } else { "threads" }),
+        KeyValue::new("hyperphp.worker.requests", i64::try_from(served).unwrap_or(i64::MAX)),
+    ];
+    if !in_process && let Some(name) = std::thread::current().name() {
+        attributes.push(KeyValue::new("thread.name", name.to_owned()));
+    }
+    attributes
 }
 
 /// Runs `f` in a span `name` of the request of this thread, if its trace is recorded.

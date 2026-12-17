@@ -16,7 +16,7 @@ threads = ["hyperphp-sapi/threads"]
 metrics = ["dep:prometheus-client"]
 # OpenTelemetry traces of the PHP requests (`otel::install`, `PoolBuilder::trace`): the worker
 # processes export their spans, so it needs the `process` crate even for threads.
-otel = ["dep:opentelemetry", "dep:hyperphp-process", "hyperphp-process/otel", "hyperphp-sapi/otel"]
+otel = ["dep:opentelemetry", "dep:tracing-opentelemetry", "dep:hyperphp-process", "hyperphp-process/otel", "hyperphp-sapi/otel"]
 
 [dependencies]
 hyperphp-sapi.workspace = true
@@ -37,11 +37,13 @@ tokio.workspace = true
 tower-layer.workspace = true
 tower-service.workspace = true
 tracing.workspace = true
+tracing-opentelemetry = { workspace = true, optional = true }
 
 [dev-dependencies]
 axum = "0.8"
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 libc.workspace = true
+opentelemetry_sdk.workspace = true
 tower-http.workspace = true
 tracing-subscriber.workspace = true
 

@@ -33,7 +33,7 @@ pub mod signals;
 mod trace;
 #[cfg(not(feature = "otel"))]
 mod trace {
-    pub(crate) fn start(_: &crate::request::RequestInfo) {}
+    pub(crate) fn start(_: &crate::request::RequestInfo, _: u64) {}
     pub(crate) fn phase<R>(_: &'static str, f: impl FnOnce() -> R) -> R {
         f()
     }

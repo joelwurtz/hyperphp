@@ -19,6 +19,15 @@ use crate::sapi;
 /// PHP has one engine per process.
 static STARTED: AtomicBool = AtomicBool::new(false);
 
+/// This process is a worker process, forked from the zygote.
+static WORKER_PROCESS: AtomicBool = AtomicBool::new(false);
+
+/// PHP runs in a worker process, rather than in threads of the server.
+#[cfg_attr(not(feature = "otel"), allow(dead_code))]
+pub(crate) fn in_worker_process() -> bool {
+    WORKER_PROCESS.load(Ordering::Relaxed)
+}
+
 /// How PHP starts: its php.ini and INI entries.
 #[derive(Debug, Clone, Default)]
 pub struct EngineConfig {
@@ -164,6 +173,7 @@ impl Engine {
     pub fn init_worker_process(&self) {
         // SAFETY: called in a forked worker process, before it runs PHP.
         unsafe { php_child_init() };
+        WORKER_PROCESS.store(true, Ordering::Relaxed);
     }
 
     /// Stops PHP in a worker process, before it exits: closes what the extensions keep open, as

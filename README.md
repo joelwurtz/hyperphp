@@ -198,11 +198,18 @@ A trace has:
 
 - the server span, `GET /index.php`, from the request to the end of its response. With a route,
   it is named after it (`GET app_products`) and has `http.route`: Symfony's (`_route` of the main
-  request), or the one the script gives to `hyperphp_set_route('/products/{id}')`;
+  request), or the one the script gives to `hyperphp_set_route('/products/{id}')`, and the size of
+  the response body (`http.response.body.size`);
+- `read body`: the read of the request body before it goes to a worker, when it has one. A body
+  above the buffer (1 MiB) goes on to PHP as it reads it;
 - `queue`: the wait for a worker;
 - `php`: the request in PHP, with `startup` and `shutdown`, and a span for each call of the
   traced functions, nested as they call each other. A database call has its SQL
-  (`db.query.text`), a call that throws is an error, with `exception.type`.
+  (`db.query.text`), a call that throws is an error, with `exception.type`. The span has the
+  worker: `hyperphp.worker.mode` (`process` or `threads`), the thread (`thread.name`) in `threads`
+  mode, and `hyperphp.worker.requests`, the requests the worker served, this one included: since
+  its worker script started, in worker mode;
+- `send response`: from the start of the response to its end, as the client reads it.
 
 The traced functions: PDO, `PDOStatement::execute`, mysqli, `pg_query` and the other pgsql
 queries, `curl_exec`, `Redis::*`, `RedisCluster::*`, `Memcached::*`, Predis, the request handler
@@ -293,7 +300,7 @@ arguments: `-L`, `-l`, paths of `.a` files), or by default those of `php-config 
 | --- | --- |
 | `hyperphp-sapi` | Starts PHP and runs its requests and worker scripts, without a web server. `threads` feature: PHP threads in this process. `otel` feature: the spans of the workers. |
 | `hyperphp-process` | Worker processes forked from a zygote, sharing one queue, as php-fpm. Any PHP. |
-| `hyperphp-tower` | A tower layer: the requests its resolver finds a PHP script for go to PHP, the others to the next service. `metrics` feature: the metrics above, in a `prometheus-client` registry (`PhpMetrics`, `PhpLayer::metrics`). `otel` feature: the traces above (`otel::install`, `PoolBuilder::trace`). |
+| `hyperphp-tower` | A tower layer: the requests its resolver finds a PHP script for go to PHP, the others to the next service. `metrics` feature: the metrics above, in a `prometheus-client` registry (`PhpMetrics`, `PhpLayer::metrics`). `otel` feature: the traces above (`otel::install`, `PoolBuilder::trace`); the server span is a child of the span the service is called in, from `tracing` with `tracing-opentelemetry` or the current OpenTelemetry context, before the `traceparent` of the client. |
 | `hyperphp` | The server binary, built on `hyperphp-tower`. |
 
 ```rust

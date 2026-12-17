@@ -134,14 +134,15 @@ pub fn work(jobs: &Arc<dyn JobSource>, options: &WorkerOptions) {
     }
 }
 
-/// Makes `context` the request of this thread, for the next SAPI activation.
+/// Makes `context` the request of this thread, for the next SAPI activation: the `served`-th
+/// request of the worker, 0 for the run of the worker script outside of a request.
 ///
 /// # Safety
 ///
 /// `context` must stay alive and in place until [`uninstall`], or another `install`, after the
 /// SAPI was deactivated.
-unsafe fn install(context: &mut Context) {
-    trace::start(&context.info);
+unsafe fn install(context: &mut Context, served: u64) {
+    trace::start(&context.info, served);
     if context.info.queued_at != 0 {
         let waited = monotonic_ns().saturating_sub(context.info.queued_at);
         context.writer.set_queue_time(Duration::from_nanos(waited));
@@ -192,8 +193,10 @@ fn uninstall() {
 
 /// Runs one request on this thread, with a full request start up and shut down.
 fn run_request(mut context: Box<Context>) {
+    let served = SERVED.get() + 1;
+    SERVED.set(served);
     // SAFETY: `context` lives until `uninstall`, after `php_request_shutdown`.
-    unsafe { install(&mut context) };
+    unsafe { install(&mut context, served) };
 
     // SAFETY: the request info and the server context of this thread are set.
     let started = trace::phase("startup", || {
@@ -270,6 +273,8 @@ struct WorkerState {
 }
 
 thread_local! {
+    /// Requests served by this thread, without a worker script.
+    static SERVED: Cell<u64> = const { Cell::new(0) };
     /// Taken out while `hyperphp_handle_request` runs, so a nested call finds nothing.
     static WORKER: Cell<Option<Box<WorkerState>>> = const { Cell::new(None) };
 }
@@ -296,7 +301,7 @@ fn run_worker_script(jobs: &Arc<dyn JobSource>, script: &WorkerScript) {
 
         // SAFETY: the boot context lives in `state` until the SAPI deactivates for it, in
         // `hyperphp_handle_request` or in `php_request_shutdown` below.
-        unsafe { install(&mut state.current) };
+        unsafe { install(&mut state.current, 0) };
         WORKER.set(Some(state));
 
         // SAFETY: the request info and the server context of this thread are set.
@@ -474,7 +479,7 @@ unsafe fn start_idle(state: &mut WorkerState) {
     state.current = boot_context(&state.script);
     // SAFETY: guaranteed by the caller. `state.current` lives until the end of the script.
     unsafe {
-        install(&mut state.current);
+        install(&mut state.current, 0);
         lifecycle::worker_request_startup();
     }
     state.active = true;
@@ -521,7 +526,7 @@ pub fn handle_request(handler: &ZendCallable) -> bool {
         // SAFETY: the worker script runs on this thread, between two requests. `state.current`
         // lives until the next call or the end of the script.
         let started = unsafe {
-            install(&mut state.current);
+            install(&mut state.current, state.served);
             trace::phase("startup", || starting(|| lifecycle::worker_request_startup()))
         };
         state.active = true;
