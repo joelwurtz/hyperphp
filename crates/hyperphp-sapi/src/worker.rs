@@ -77,6 +77,9 @@ impl WorkerScript {
 pub trait JobSource: Send + Sync {
     /// The next request, `None` once the worker stops.
     fn recv(&self) -> Option<Box<Context>>;
+
+    /// The server stops: no request comes any more. Takes no request.
+    fn closed(&self) -> bool;
 }
 
 /// The queue of the PHP threads of this process.
@@ -96,6 +99,10 @@ impl JobSource for flume::Receiver<Job> {
             server_vars,
             body,
         }))
+    }
+
+    fn closed(&self) -> bool {
+        self.is_disconnected()
     }
 }
 
@@ -296,13 +303,20 @@ fn run_worker_script(jobs: &Arc<dyn JobSource>, script: &WorkerScript) {
         lifecycle::worker_script_end();
         state.current.writer.finish();
 
-        if state.closed {
+        // A script that fails before its first request never sees the queue close: check it.
+        if state.closed || jobs.closed() {
             return;
         }
 
         tracing::warn!("the worker script stopped, starting it again");
         if state.served == 0 && started_at.elapsed() < MIN_WORKER_LIFETIME {
-            std::thread::sleep(MIN_WORKER_LIFETIME);
+            let restart_at = Instant::now() + MIN_WORKER_LIFETIME;
+            while Instant::now() < restart_at {
+                if jobs.closed() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
         }
     }
 }

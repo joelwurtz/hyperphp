@@ -107,6 +107,8 @@ while (hyperphp_handle_request($handler)) {
   script, and the script ends. hyperphp starts it again. A script that catches the exception goes
   on, and its next call sends the response.
 - `exit()` ends the script normally, and it starts again.
+- The worker script must exist when the server starts. A script that ends before its first request
+  (an error while it boots) starts again a second later, until the server stops.
 - An INI change (`ini_set`) ends with its request. The changes the script makes before its first
   request stay.
 

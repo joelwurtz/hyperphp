@@ -536,6 +536,57 @@ fn graceful_stop_finishes_the_requests_in_flight() {
     }
 }
 
+/// The exit status of `child`, `None` if it still runs after `timeout`.
+fn wait_timeout(child: &mut Child, timeout: Duration) -> Option<std::process::ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait().unwrap() {
+            return Some(status);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    None
+}
+
+#[test]
+fn missing_worker_script_is_a_start_up_error() {
+    for mode in modes() {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_hyperphp"))
+            .arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/root"))
+            .args(["--listen", "127.0.0.1:0", "--mode", mode, "-n"])
+            .args(["--workers", "1", "--worker", "missing.php"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let status = wait_timeout(&mut child, Duration::from_secs(5));
+        if status.is_none() {
+            let _ = child.kill();
+        }
+        let mut log = String::new();
+        child.stdout.take().unwrap().read_to_string(&mut log).unwrap();
+        child.stderr.take().unwrap().read_to_string(&mut log).unwrap();
+        let status = status.unwrap_or_else(|| panic!("{mode}: the server runs without its worker script\n{log}"));
+        assert!(!status.success(), "{mode}: {status}");
+        assert!(log.contains("missing.php is not a file"), "{mode}: {log}");
+    }
+}
+
+#[test]
+fn worker_script_failing_before_its_first_request_does_not_block_the_stop() {
+    for mode in modes() {
+        let mut server = Server::start(mode, &["--workers", "2", "--worker", "../worker/broken.php"]);
+        std::thread::sleep(Duration::from_millis(300));
+
+        server.signal("TERM");
+        let status = wait_timeout(&mut server.child, Duration::from_secs(5))
+            .unwrap_or_else(|| panic!("{mode}: still running\n{}", server.log()));
+        assert!(status.success(), "{mode}: {status}\n{}", server.log());
+        assert!(server.log().contains("fails before its first request"), "{mode}");
+    }
+}
+
 #[test]
 fn php_ini() {
     let ini = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/php.ini");

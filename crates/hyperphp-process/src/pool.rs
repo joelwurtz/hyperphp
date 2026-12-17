@@ -1026,8 +1026,8 @@ pub struct WorkerJobs {
     requests: Shm,
     ring: Ring,
     take: OwnedFd,
-    /// Closed when this process exits: the master sees it.
-    _control: OwnedFd,
+    /// Closed when this process exits: the master sees it. The master closes it when it stops.
+    control: OwnedFd,
     link: Arc<Mutex<WorkerLink>>,
     max_requests: u64,
     served: AtomicU64,
@@ -1057,7 +1057,7 @@ impl WorkerJobs {
             requests: Shm::map(requests)?,
             ring: Ring::new(Shm::map(ring)?)?,
             take,
-            _control: control,
+            control,
             link: Arc::new(Mutex::new(WorkerLink {
                 slots: Slots::map(slots)?,
                 conns,
@@ -1141,6 +1141,12 @@ impl JobSource for WorkerJobs {
                 },
             }));
         }
+    }
+
+    /// The master closes the control socket when it stops, and never writes to it.
+    fn closed(&self) -> bool {
+        let mut fds = [PollFd::new(self.control.as_fd(), PollFlags::POLLIN)];
+        poll(&mut fds, PollTimeout::ZERO).is_ok_and(|_| fds[0].revents().is_some_and(|r| !r.is_empty()))
     }
 }
 

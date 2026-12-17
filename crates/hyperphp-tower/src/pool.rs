@@ -41,6 +41,8 @@ pub enum PoolError {
     Process(#[from] hyperphp_process::ProcessPoolError),
     #[error("the worker script path has a NUL byte")]
     WorkerScript,
+    #[error("the worker script {0} is not a file")]
+    WorkerScriptNotFound(PathBuf),
 }
 
 /// How the workers start, and what they run.
@@ -136,7 +138,13 @@ impl PoolBuilder {
 
     fn options(&self) -> Result<WorkerOptions, PoolError> {
         let script = match &self.worker {
-            Some((root, script)) => Some(WorkerScript::new(root, script).ok_or(PoolError::WorkerScript)?),
+            Some((root, script)) => {
+                let path = root.join(script);
+                if !path.is_file() {
+                    return Err(PoolError::WorkerScriptNotFound(path));
+                }
+                Some(WorkerScript::new(root, script).ok_or(PoolError::WorkerScript)?)
+            }
             None => None,
         };
         Ok(WorkerOptions { script })
