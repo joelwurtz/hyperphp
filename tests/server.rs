@@ -792,8 +792,9 @@ fn process_queue_drops_the_requests_of_gone_clients() {
 
     // The only worker is busy: the next request waits in the queue, and its client gives up.
     let busy = {
-        let url = server.url("/sleep.php?us=800000");
-        std::thread::spawn(move || client().get(url).send().map(|r| r.status()))
+        // Built here: under load, building a client can take longer than the wait below.
+        let request = client().get(server.url("/sleep.php?us=800000"));
+        std::thread::spawn(move || request.send().map(|r| r.status()))
     };
     std::thread::sleep(Duration::from_millis(100));
     let gone = client()
