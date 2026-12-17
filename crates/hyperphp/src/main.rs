@@ -9,7 +9,7 @@ mod signals;
 use std::{process::ExitCode, time::Duration};
 
 use clap::Parser;
-use hyperphp_tower::{Mode as PoolMode, PhpLayer, Pool};
+use hyperphp_tower::{Mode as PoolMode, PhpLayer, Pool, otel::TraceConfig};
 use nix::sys::signal::Signal;
 use tokio_util::sync::CancellationToken;
 use tower::Layer;
@@ -31,7 +31,14 @@ fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new(if config.debug { "debug" } else { "info" })),
+                // The exporter of the traces logs its start in each worker process.
+                .unwrap_or_else(|_| {
+                    EnvFilter::new(if config.debug {
+                        "debug"
+                    } else {
+                        "info,opentelemetry=warn"
+                    })
+                }),
         )
         .init();
 
@@ -90,6 +97,15 @@ fn main() -> ExitCode {
     blocked.extend(signals::STOP);
     let waited = signals::block(&blocked);
     hyperphp_tower::block_php_timers();
+
+    // Before the pool: its spans go to the exporter of the process.
+    let tracer = match config.trace.then(hyperphp_tower::otel::install).transpose() {
+        Ok(tracer) => tracer,
+        Err(err) => {
+            tracing::error!("cannot export the traces: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     let pool = match start_pool(&config, &root, mode) {
         Ok(pool) => pool,
@@ -182,6 +198,9 @@ fn main() -> ExitCode {
     // The PHP workers stop once the HTTP threads stopped sending them requests.
     server.join();
     pool.shutdown(config.shutdown_timeout);
+    if let Some(tracer) = tracer {
+        let _ = tracer.shutdown();
+    }
 
     ExitCode::SUCCESS
 }
@@ -205,6 +224,14 @@ fn start_pool(config: &Config, root: &std::path::Path, mode: PoolMode) -> Result
     }
     if let Some(worker) = &config.worker {
         pool = pool.worker_script(root, worker);
+    }
+    if config.trace {
+        let mut trace = TraceConfig::default();
+        if config.no_default_trace_functions {
+            trace.functions.clear();
+        }
+        trace.functions.extend(config.trace_function.iter().cloned());
+        pool = pool.trace(trace);
     }
     pool.start(mode)
 }

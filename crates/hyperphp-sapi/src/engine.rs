@@ -30,6 +30,67 @@ pub struct EngineConfig {
     pub no_php_ini: bool,
     /// INI entries, `name=value`: they win over the php.ini.
     pub defines: Vec<String>,
+    /// Record OpenTelemetry spans for the requests (`otel` feature, ignored without).
+    pub trace: Option<TraceConfig>,
+}
+
+/// What the workers record in the trace of a request.
+#[derive(Debug, Clone)]
+pub struct TraceConfig {
+    /// The PHP functions with a span of their own: `function`, `Class::method` or `Class::*` for
+    /// every method of a class, case insensitive. Defaults to [`TraceConfig::DEFAULT_FUNCTIONS`].
+    pub functions: Vec<String>,
+}
+
+impl TraceConfig {
+    /// The calls that take time in a request: databases, HTTP, caches, and the handler and the
+    /// templates of the usual frameworks.
+    pub const DEFAULT_FUNCTIONS: &[&str] = &[
+        "PDO::__construct",
+        "PDO::connect",
+        "PDO::exec",
+        "PDO::query",
+        "PDO::prepare",
+        "PDO::beginTransaction",
+        "PDO::commit",
+        "PDO::rollBack",
+        "PDOStatement::execute",
+        "mysqli::__construct",
+        "mysqli::connect",
+        "mysqli::real_connect",
+        "mysqli::query",
+        "mysqli::real_query",
+        "mysqli::multi_query",
+        "mysqli::prepare",
+        "mysqli_stmt::execute",
+        "mysqli_connect",
+        "mysqli_real_connect",
+        "mysqli_query",
+        "mysqli_real_query",
+        "mysqli_multi_query",
+        "mysqli_prepare",
+        "mysqli_stmt_execute",
+        "pg_connect",
+        "pg_query",
+        "pg_query_params",
+        "pg_execute",
+        "curl_exec",
+        "Redis::*",
+        "RedisCluster::*",
+        "Memcached::*",
+        "Predis\\Client::executeCommand",
+        "Symfony\\Component\\HttpKernel\\HttpKernel::handle",
+        "Illuminate\\Foundation\\Http\\Kernel::handle",
+        "Twig\\Environment::render",
+    ];
+}
+
+impl Default for TraceConfig {
+    fn default() -> Self {
+        Self {
+            functions: Self::DEFAULT_FUNCTIONS.iter().map(|&f| f.to_owned()).collect(),
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -60,6 +121,11 @@ impl Engine {
     }
 
     fn start_once(config: &EngineConfig) -> Result<Self, EngineError> {
+        #[cfg(feature = "otel")]
+        if let Some(trace) = &config.trace {
+            crate::trace::configure(&trace.functions);
+        }
+
         let mut module = Box::new(sapi::build_module()?);
         // As the CLI does: a php.ini in the working directory is not loaded.
         module.php_ini_ignore_cwd = 1;

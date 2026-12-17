@@ -8,7 +8,7 @@ use std::{
 
 use bytes::Bytes;
 use http::{Request, Response, StatusCode};
-use http_body::Body;
+use http_body::{Body, Frame, SizeHint};
 use http_body_util::{BodyExt, combinators::UnsyncBoxBody};
 use tower_layer::Layer;
 use tower_service::Service;
@@ -38,6 +38,8 @@ pub struct PhpLayer<R> {
     options: Options,
     #[cfg(feature = "metrics")]
     metrics: Option<Arc<crate::metrics::PhpMetrics>>,
+    #[cfg(feature = "otel")]
+    tracer: Option<Arc<opentelemetry::global::BoxedTracer>>,
 }
 
 impl<R> Clone for PhpLayer<R> {
@@ -48,13 +50,19 @@ impl<R> Clone for PhpLayer<R> {
             options: self.options,
             #[cfg(feature = "metrics")]
             metrics: self.metrics.clone(),
+            #[cfg(feature = "otel")]
+            tracer: self.tracer.clone(),
         }
     }
 }
 
 impl<R> PhpLayer<R> {
+    /// Traces the requests when the workers of `pool` do ([`PoolBuilder::trace`](crate::PoolBuilder::trace)),
+    /// with the tracer provider of the process as it is now.
     pub fn new(pool: Pool, resolver: R) -> Self {
         Self {
+            #[cfg(feature = "otel")]
+            tracer: pool.traced().then(|| Arc::new(crate::otel::tracer())),
             pool,
             resolver: Arc::new(resolver),
             options: Options {
@@ -98,6 +106,8 @@ impl<S, R> Layer<S> for PhpLayer<R> {
             options: self.options,
             #[cfg(feature = "metrics")]
             metrics: self.metrics.clone(),
+            #[cfg(feature = "otel")]
+            tracer: self.tracer.clone(),
         }
     }
 }
@@ -110,6 +120,8 @@ pub struct PhpService<S, R> {
     options: Options,
     #[cfg(feature = "metrics")]
     metrics: Option<Arc<crate::metrics::PhpMetrics>>,
+    #[cfg(feature = "otel")]
+    tracer: Option<Arc<opentelemetry::global::BoxedTracer>>,
 }
 
 impl<S: Clone, R> Clone for PhpService<S, R> {
@@ -121,6 +133,8 @@ impl<S: Clone, R> Clone for PhpService<S, R> {
             options: self.options,
             #[cfg(feature = "metrics")]
             metrics: self.metrics.clone(),
+            #[cfg(feature = "otel")]
+            tracer: self.tracer.clone(),
         }
     }
 }
@@ -160,27 +174,73 @@ where
         let pool = self.pool.clone();
         let options = self.options;
         #[cfg(feature = "metrics")]
-        let metrics = self.metrics.clone().map(crate::metrics::RequestMetrics::start);
+        let mut metrics = self.metrics.clone().map(crate::metrics::RequestMetrics::start);
+        #[cfg(feature = "otel")]
+        let (mut span, trace) = match &self.tracer {
+            Some(tracer) => {
+                let (span, trace) = crate::otel::RequestSpan::start(tracer, &parts, &script);
+                (Some(span), trace)
+            }
+            None => (None, None),
+        };
+        #[cfg(not(feature = "otel"))]
+        let trace = None;
 
         Box::pin(async move {
-            let response = php(&pool, options, &parts, &script, body).await;
+            let response = php(&pool, options, &parts, &script, body, trace).await;
 
             #[cfg(feature = "metrics")]
-            if let Some(mut metrics) = metrics {
+            if let Some(metrics) = &mut metrics {
                 let queue_time = response.extensions().get::<crate::QueueTime>().map(|t| t.0);
                 metrics.respond(response.status(), queue_time);
-                return Ok(response.map(|body| {
-                    crate::metrics::MeteredBody {
-                        body,
-                        _metrics: metrics,
-                    }
-                    .map_err(|never| match never {})
-                    .boxed_unsync()
-                }));
+            }
+            #[cfg(feature = "otel")]
+            if let Some(span) = &mut span {
+                let route = response.extensions().get::<crate::PhpRoute>();
+                span.respond(response.status(), route.map(|r| r.0.as_str()));
             }
 
-            Ok(response.map(|body| body.map_err(|never| match never {}).boxed_unsync()))
+            let guard = ResponseGuard {
+                #[cfg(feature = "metrics")]
+                _metrics: metrics,
+                #[cfg(feature = "otel")]
+                _span: span,
+            };
+            Ok(response.map(|body| GuardedBody { body, _guard: guard }.boxed_unsync()))
         })
+    }
+}
+
+/// What a PHP response keeps until its body ends, or the client goes away: the metrics and the
+/// span of its request.
+struct ResponseGuard {
+    #[cfg(feature = "metrics")]
+    _metrics: Option<crate::metrics::RequestMetrics>,
+    #[cfg(feature = "otel")]
+    _span: Option<crate::otel::RequestSpan>,
+}
+
+struct GuardedBody {
+    body: crate::PhpBody,
+    _guard: ResponseGuard,
+}
+
+impl Body for GuardedBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        Pin::new(&mut self.get_mut().body)
+            .poll_frame(cx)
+            .map_err(|never| match never {})
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
     }
 }
 
@@ -190,6 +250,7 @@ async fn php<B>(
     parts: &http::request::Parts,
     script: &crate::PhpScript,
     body: B,
+    trace: Option<hyperphp_sapi::request::TraceParent>,
 ) -> Response<crate::PhpBody>
 where
     B: Body + Send + 'static,
@@ -206,7 +267,7 @@ where
         }
     };
 
-    let Some((job, response)) = request::job(parts, script, body, deadline) else {
+    let Some((job, response)) = request::job(parts, script, body, deadline, trace) else {
         return request::status(StatusCode::BAD_REQUEST);
     };
 

@@ -6,6 +6,10 @@
 //!   script (`hyperphp_handle_request()`), which keeps its state between requests.
 //! - [`request`] has what goes to PHP ([`Job`](request::Job)) and what comes back
 //!   ([`ResponseStart`](request::ResponseStart)).
+//! - With the `otel` feature, the workers record OpenTelemetry spans for the requests whose trace
+//!   the server records ([`RequestInfo::trace`](request::RequestInfo::trace)), and for the PHP
+//!   functions of [`TraceConfig`], with the tracer provider of the process
+//!   (`opentelemetry::global`).
 //! - With the `threads` feature, [`threads::ThreadPool`] runs PHP threads in this process. It needs
 //!   a thread safe (ZTS) PHP: the build fails otherwise.
 //!
@@ -24,11 +28,21 @@ mod module;
 pub mod request;
 mod sapi;
 pub mod signals;
+#[cfg(feature = "otel")]
+mod trace;
+#[cfg(not(feature = "otel"))]
+mod trace {
+    pub(crate) fn start(_: &crate::request::RequestInfo) {}
+    pub(crate) fn phase<R>(_: &'static str, f: impl FnOnce() -> R) -> R {
+        f()
+    }
+    pub(crate) fn finish() {}
+}
 #[cfg(feature = "threads")]
 pub mod threads;
 pub mod worker;
 
-pub use engine::{Engine, EngineConfig, EngineError};
+pub use engine::{Engine, EngineConfig, EngineError, TraceConfig};
 pub use sapi::Context;
 
 #[cfg(feature = "threads")]

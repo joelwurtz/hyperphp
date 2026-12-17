@@ -26,6 +26,8 @@
 //! ```
 
 mod ipc;
+#[cfg(feature = "otel")]
+pub mod otel;
 mod pool;
 mod shm;
 mod zygote;

@@ -28,9 +28,14 @@ impl Server {
     }
 
     fn start_in(root: &std::path::Path, mode: &str, args: &[&str]) -> Self {
+        Self::start_with_env(root, mode, args, &[])
+    }
+
+    fn start_with_env(root: &std::path::Path, mode: &str, args: &[&str], env: &[(&str, &str)]) -> Self {
         let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
 
         let mut child = Command::new(env!("CARGO_BIN_EXE_hyperphp"))
+            .envs(env.iter().copied())
             .arg(root)
             .args(["--listen", &format!("127.0.0.1:{port}"), "--mode", mode])
             // Without the php.ini of the host, unless the test gives one.
@@ -1259,4 +1264,224 @@ fn unreadable_script_is_forbidden() {
         assert_eq!(response.text().unwrap(), "Access denied.\n");
     }
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// An OTLP collector, over HTTP with JSON: keeps the spans it receives.
+struct Collector {
+    port: u16,
+    spans: Arc<Mutex<Vec<serde_json::Value>>>,
+}
+
+impl Collector {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let spans = Arc::new(Mutex::new(Vec::new()));
+
+        let received = spans.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().map_while(Result::ok) {
+                let received = received.clone();
+                std::thread::spawn(move || Self::serve(stream, &received));
+            }
+        });
+
+        Self { port, spans }
+    }
+
+    fn serve(stream: TcpStream, spans: &Mutex<Vec<serde_json::Value>>) {
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut stream = stream;
+        loop {
+            let mut length = 0;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    return;
+                }
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+
+            let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            for resource in request["resourceSpans"].as_array().unwrap() {
+                for scope in resource["scopeSpans"].as_array().unwrap() {
+                    spans
+                        .lock()
+                        .unwrap()
+                        .extend(scope["spans"].as_array().unwrap().iter().cloned());
+                }
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{}")
+                .unwrap();
+        }
+    }
+
+    fn endpoint(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    /// The spans of `trace_id`, once there are `count` of them.
+    fn wait(&self, trace_id: &str, count: usize) -> Vec<serde_json::Value> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let spans = self.trace(trace_id);
+            if spans.len() >= count || Instant::now() > deadline {
+                return spans;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn trace(&self, trace_id: &str) -> Vec<serde_json::Value> {
+        let spans = self.spans.lock().unwrap();
+        spans.iter().filter(|s| s["traceId"] == trace_id).cloned().collect()
+    }
+}
+
+/// The value of the attribute `key` of `span`, as a string.
+fn attribute(span: &serde_json::Value, key: &str) -> Option<String> {
+    let attribute = span["attributes"].as_array()?.iter().find(|a| a["key"] == key)?;
+    let value = attribute["value"].as_object()?.values().next()?;
+    Some(value.as_str().map_or_else(|| value.to_string(), str::to_owned))
+}
+
+/// The one span named `name`.
+fn span<'a>(spans: &'a [serde_json::Value], name: &str) -> &'a serde_json::Value {
+    let found = spans.iter().filter(|s| s["name"] == name).collect::<Vec<_>>();
+    assert_eq!(found.len(), 1, "one span {name} in {spans:#?}");
+    found[0]
+}
+
+fn traced_server(mode: &str, collector: &Collector, args: &[&str]) -> Server {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/root");
+    let endpoint = collector.endpoint();
+    let mut args = args.to_vec();
+    args.extend(["--workers", "1", "--trace"]);
+    Server::start_with_env(
+        &root,
+        mode,
+        &args,
+        &[
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", &endpoint),
+            ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json"),
+            ("OTEL_BSP_SCHEDULE_DELAY", "50"),
+        ],
+    )
+}
+
+#[test]
+fn traces_follow_the_request_into_php() {
+    const CLIENT_SPAN: &str = "b7ad6b7169203331";
+    const TRACE: &str = "0af7651916cd43dd8448eb211c80319c";
+    const NOT_SAMPLED: &str = "11111111111111111111111111111111";
+    const HANDLE: &str = "Symfony\\Component\\HttpKernel\\HttpKernel::handle";
+
+    for mode in modes() {
+        let collector = Collector::start();
+        let server = traced_server(
+            mode,
+            &collector,
+            &["--trace-function", "traced_work", "--trace-function", "Traced_Failure"],
+        );
+
+        for (trace, flags) in [(NOT_SAMPLED, "00"), (TRACE, "01")] {
+            let response = client()
+                .get(server.url("/trace.php?a=1"))
+                .header("traceparent", format!("00-{trace}-{CLIENT_SPAN}-{flags}"))
+                .send()
+                .unwrap();
+            assert_eq!(response.text().unwrap(), "handled", "{mode}");
+        }
+
+        // The server, queue, php, startup, shutdown, two handles and two functions.
+        let spans = collector.wait(TRACE, 9);
+        assert_eq!(spans.len(), 9, "{mode}: {spans:#?}");
+        assert!(collector.trace(NOT_SAMPLED).is_empty(), "{mode}");
+
+        // Named after the route of the main request, not of the sub-request.
+        let request = span(&spans, "GET app_trace");
+        assert_eq!(request["kind"], 2, "{mode}: a server span");
+        assert_eq!(request["parentSpanId"], CLIENT_SPAN, "{mode}");
+        assert_eq!(attribute(request, "http.route").as_deref(), Some("app_trace"), "{mode}");
+        assert_eq!(attribute(request, "http.response.status_code").as_deref(), Some("200"));
+        assert_eq!(attribute(request, "url.path").as_deref(), Some("/trace.php"), "{mode}");
+        assert_eq!(attribute(request, "url.query").as_deref(), Some("a=1"), "{mode}");
+
+        let id = |span: &serde_json::Value| span["spanId"].clone();
+        for name in ["queue", "php"] {
+            assert_eq!(span(&spans, name)["parentSpanId"], id(request), "{mode}: {name}");
+        }
+        let php = span(&spans, "php");
+        for name in ["startup", "shutdown"] {
+            assert_eq!(span(&spans, name)["parentSpanId"], id(php), "{mode}: {name}");
+        }
+
+        let handles = spans.iter().filter(|s| s["name"] == HANDLE).collect::<Vec<_>>();
+        let main = handles.iter().find(|s| s["parentSpanId"] == id(php));
+        let main = main.unwrap_or_else(|| panic!("{mode}: {handles:#?}"));
+        assert!(
+            handles.iter().any(|s| s["parentSpanId"] == id(main)),
+            "{mode}: the sub-request"
+        );
+
+        let work = span(&spans, "traced_work");
+        assert_eq!(work["parentSpanId"], id(main), "{mode}");
+        let failure = span(&spans, "traced_failure");
+        assert_eq!(failure["parentSpanId"], id(work), "{mode}");
+        assert_eq!(failure["status"]["code"], 2, "{mode}: an error");
+        assert_eq!(
+            attribute(failure, "exception.type").as_deref(),
+            Some("RuntimeException"),
+            "{mode}"
+        );
+    }
+}
+
+#[test]
+fn traces_of_a_worker_script() {
+    for mode in modes() {
+        let collector = Collector::start();
+        let server = traced_server(
+            mode,
+            &collector,
+            &[
+                "--worker",
+                "../worker/worker.php",
+                "--no-default-trace-functions",
+                "--trace-function",
+                "json_encode",
+            ],
+        );
+
+        let traces = ["0af7651916cd43dd8448eb211c80319c", "4bf92f3577b34da6a3ce929d0e0e4736"];
+        for trace in traces {
+            let response = client()
+                .get(server.url("/"))
+                .header("traceparent", format!("00-{trace}-b7ad6b7169203331-01"))
+                .send()
+                .unwrap();
+            assert_eq!(response.status(), 200, "{mode}");
+        }
+
+        // Each request has its own spans: the server, queue, php, startup, shutdown, json_encode.
+        for trace in traces {
+            let spans = collector.wait(trace, 6);
+            assert_eq!(spans.len(), 6, "{mode}: {spans:#?}");
+            let php = span(&spans, "php");
+            assert_eq!(span(&spans, "json_encode")["parentSpanId"], php["spanId"], "{mode}");
+            let request = spans.iter().find(|s| s["kind"] == 2).unwrap();
+            assert_eq!(php["parentSpanId"], request["spanId"], "{mode}");
+        }
+    }
 }

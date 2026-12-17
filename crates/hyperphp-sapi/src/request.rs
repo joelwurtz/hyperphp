@@ -87,6 +87,16 @@ pub struct RequestInfo {
     pub head_only: bool,
     /// When the request was queued for a worker, [`monotonic_ns`]: 0 when unknown.
     pub queued_at: u64,
+    /// The span of the server for this request, when its trace is recorded: the worker records
+    /// its spans under it (`otel` feature).
+    pub trace: Option<TraceParent>,
+}
+
+/// A span of a recorded trace, as W3C trace context identifies it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TraceParent {
+    pub trace_id: [u8; 16],
+    pub span_id: [u8; 8],
 }
 
 /// `CLOCK_MONOTONIC` in nanoseconds: the same clock in every process of the machine, so a worker
@@ -245,6 +255,9 @@ pub struct ResponseHead {
     /// How long the request waited in the queue before a worker took it: `None` for a response no
     /// worker made.
     pub queue_time: Option<Duration>,
+    /// The route of the application that handled the request (`hyperphp_set_route()`), for the
+    /// traces.
+    pub route: Option<String>,
 }
 
 impl ResponseHead {
@@ -254,6 +267,7 @@ impl ResponseHead {
             reason: None,
             headers: Vec::new(),
             queue_time: None,
+            route: None,
         }
     }
 }
@@ -299,6 +313,7 @@ pub struct ResponseWriter {
     discard: bool,
     /// Given to the head, whichever sets it.
     queue_time: Option<Duration>,
+    route: Option<String>,
 }
 
 impl ResponseWriter {
@@ -311,6 +326,7 @@ impl ResponseWriter {
             aborted: false,
             discard: false,
             queue_time: None,
+            route: None,
         }
     }
 
@@ -365,6 +381,12 @@ impl ResponseWriter {
         self.queue_time = Some(queue_time);
     }
 
+    /// The route of the application that handles the request, given with the head: ignored once
+    /// the response started.
+    pub fn set_route(&mut self, route: String) {
+        self.route = Some(route);
+    }
+
     pub fn set_head(&mut self, head: ResponseHead) {
         if !self.is_started() {
             self.head = Some(head);
@@ -414,6 +436,7 @@ impl ResponseWriter {
         if !self.is_started() {
             let mut head = self.head.take().unwrap_or_else(|| ResponseHead::status(StatusCode::OK));
             head.queue_time = self.queue_time;
+            head.route = self.route.take();
             let first = self.buf.split().freeze();
 
             self.aborted = !match &mut self.sink {
@@ -467,6 +490,7 @@ impl ResponseWriter {
                 .take()
                 .unwrap_or_else(|| ResponseHead::status(StatusCode::INTERNAL_SERVER_ERROR));
             head.queue_time = self.queue_time;
+            head.route = self.route.take();
             let body = self.buf.split().freeze();
 
             match &mut self.sink {

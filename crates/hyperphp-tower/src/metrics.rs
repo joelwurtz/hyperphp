@@ -2,15 +2,11 @@
 //! `prometheus-client`.
 
 use std::{
-    pin::Pin,
     sync::Arc,
-    task::{Context, Poll},
     time::{Duration, Instant},
 };
 
-use bytes::Bytes;
 use http::StatusCode;
-use http_body::{Body, Frame, SizeHint};
 use prometheus_client::{
     collector::Collector,
     encoding::{DescriptorEncoder, EncodeLabelSet, EncodeMetric},
@@ -131,30 +127,6 @@ impl Drop for RequestMetrics {
                 .inc();
             self.metrics.duration.observe(self.start.elapsed().as_secs_f64());
         }
-    }
-}
-
-/// A response body that ends the [`RequestMetrics`] of its request when it is dropped: after its
-/// end, or when the client went away.
-pub(crate) struct MeteredBody<B> {
-    pub(crate) body: B,
-    pub(crate) _metrics: RequestMetrics,
-}
-
-impl<B: Body<Data = Bytes> + Unpin> Body for MeteredBody<B> {
-    type Data = Bytes;
-    type Error = B::Error;
-
-    fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, B::Error>>> {
-        Pin::new(&mut self.get_mut().body).poll_frame(cx)
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.body.is_end_stream()
-    }
-
-    fn size_hint(&self) -> SizeHint {
-        self.body.size_hint()
     }
 }
 

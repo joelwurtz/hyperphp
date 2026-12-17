@@ -16,8 +16,8 @@ use bytes::Bytes;
 use http::{HeaderName, HeaderValue, StatusCode};
 
 use hyperphp_sapi::{
-    EngineConfig,
-    request::{RequestInfo, ResponseHead, ServerVars},
+    EngineConfig, TraceConfig,
+    request::{RequestInfo, ResponseHead, ServerVars, TraceParent},
     worker::{WorkerOptions, WorkerScript},
 };
 
@@ -244,6 +244,14 @@ pub fn encode_request(e: &mut Encoder, info: &RequestInfo, vars: &ServerVars, bo
     e.f64(info.request_time);
     e.u8(u8::from(info.head_only));
     e.u64(info.queued_at);
+    match &info.trace {
+        Some(trace) => {
+            e.u8(1);
+            e.0.extend_from_slice(&trace.trace_id);
+            e.0.extend_from_slice(&trace.span_id);
+        }
+        None => e.u8(0),
+    }
 
     e.bytes(vars_buf);
     e.u32(vars_entries.len() as u32);
@@ -274,6 +282,13 @@ pub fn decode_request(data: &[u8]) -> io::Result<(RequestInfo, ServerVars, Bytes
         request_time: d.f64()?,
         head_only: d.u8()? != 0,
         queued_at: d.u64()?,
+        trace: match d.u8()? {
+            0 => None,
+            _ => Some(TraceParent {
+                trace_id: d.array()?,
+                span_id: d.array()?,
+            }),
+        },
     };
 
     let vars_buf = d.bytes()?.to_vec();
@@ -304,6 +319,7 @@ pub fn encode_head(head: &ResponseHead, e: &mut Encoder) {
         u64::try_from(t.as_nanos()).unwrap_or(NO_QUEUE_TIME - 1)
     }));
     e.optional(head.reason.as_deref());
+    e.optional(head.route.as_ref().map(String::as_bytes));
     e.u32(head.headers.len() as u32);
     for (name, value) in &head.headers {
         e.bytes(name.as_str().as_bytes());
@@ -323,6 +339,10 @@ pub fn decode_head(data: &[u8]) -> io::Result<(ResponseHead, usize)> {
         0 => None,
         _ => Some(Bytes::copy_from_slice(d.bytes()?)),
     };
+    let route = match d.u8()? {
+        0 => None,
+        _ => Some(String::from_utf8(d.bytes()?.to_vec()).map_err(|_| invalid())?),
+    };
     let count = d.u32()? as usize;
     let mut headers = Vec::with_capacity(count.min(256));
 
@@ -339,6 +359,7 @@ pub fn decode_head(data: &[u8]) -> io::Result<(ResponseHead, usize)> {
             reason,
             headers,
             queue_time,
+            route,
         },
         offset,
     ))
@@ -358,6 +379,16 @@ pub fn encode_zygote_config(config: &ZygoteConfig) -> Vec<u8> {
     e.u32(config.engine.defines.len() as u32);
     for define in &config.engine.defines {
         e.bytes(define.as_bytes());
+    }
+    match &config.engine.trace {
+        Some(trace) => {
+            e.u8(1);
+            e.u32(trace.functions.len() as u32);
+            for function in &trace.functions {
+                e.bytes(function.as_bytes());
+            }
+        }
+        None => e.u8(0),
     }
     match &config.options.script {
         Some(script) => {
@@ -386,6 +417,14 @@ pub fn decode_zygote_config(data: &[u8]) -> io::Result<ZygoteConfig> {
     let defines = (0..d.u32()?)
         .map(|_| string(d.bytes()?))
         .collect::<io::Result<Vec<_>>>()?;
+    let trace = match d.u8()? {
+        0 => None,
+        _ => Some(TraceConfig {
+            functions: (0..d.u32()?)
+                .map(|_| string(d.bytes()?))
+                .collect::<io::Result<Vec<_>>>()?,
+        }),
+    };
     let script = match d.u8()? {
         0 => None,
         _ => {
@@ -407,6 +446,7 @@ pub fn decode_zygote_config(data: &[u8]) -> io::Result<ZygoteConfig> {
             php_ini,
             no_php_ini,
             defines,
+            trace,
         },
         options: WorkerOptions { script },
         max_requests,
@@ -432,6 +472,10 @@ mod tests {
             request_time: 12.5,
             head_only: false,
             queued_at: 42,
+            trace: Some(TraceParent {
+                trace_id: [1; 16],
+                span_id: [2; 8],
+            }),
         };
         let mut vars = ServerVars::default();
         vars.push(b"REQUEST_METHOD", b"POST");
@@ -454,6 +498,7 @@ mod tests {
         assert_eq!(decoded.request_time, 12.5);
         assert!(!decoded.head_only);
         assert_eq!(decoded.queued_at, 42);
+        assert_eq!(decoded.trace, info.trace);
         assert_eq!(decoded_vars.iter().collect::<Vec<_>>(), vars.iter().collect::<Vec<_>>());
         assert_eq!(body, "hello");
         assert!(more);
@@ -471,6 +516,7 @@ mod tests {
                 (HeaderName::from_static("x-a"), HeaderValue::from_static("2")),
             ],
             queue_time: Some(Duration::from_micros(1500)),
+            route: Some("app_products".into()),
         };
         let mut e = Encoder::default();
         encode_head(&head, &mut e);
@@ -481,6 +527,7 @@ mod tests {
         assert_eq!(decoded.reason, head.reason);
         assert_eq!(decoded.headers, head.headers);
         assert_eq!(decoded.queue_time, head.queue_time);
+        assert_eq!(decoded.route, head.route);
         assert_eq!(&e.0[offset..], b"body");
 
         let mut e = Encoder::default();

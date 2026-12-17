@@ -12,6 +12,8 @@ default = []
 threads = []
 # Do not link the `libphp` of an installed PHP: the binary links PHP itself (ext-php-rs `PhpBinaryBuild`).
 static-php = []
+# OpenTelemetry spans of the PHP requests and of the functions they call (Zend observer API).
+otel = ["dep:opentelemetry", "ext-php-rs/observer"]
 
 [dependencies]
 ext-php-rs.workspace = true
@@ -20,6 +22,7 @@ flume.workspace = true
 http.workspace = true
 parking_lot.workspace = true
 nix.workspace = true
+opentelemetry = { workspace = true, optional = true }
 thiserror.workspace = true
 tracing.workspace = true
 

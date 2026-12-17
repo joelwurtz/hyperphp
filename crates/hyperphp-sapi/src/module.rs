@@ -42,6 +42,18 @@ pub fn fastcgi_finish_request() -> bool {
     true
 }
 
+/// Names the route of the application that handles the request (`/products/{id}`, or the name
+/// of the route), for the traces: the server span is named after it. Symfony's is found without
+/// it. `false` outside of a request.
+#[php_function]
+pub fn hyperphp_set_route(route: String) -> bool {
+    let Some(context) = context() else {
+        return false;
+    };
+    context.writer.set_route(route);
+    true
+}
+
 /// The headers of the request, named as the client would (`Content-Type`), as php-fpm gives them.
 #[php_function]
 pub fn getallheaders() -> Option<ZBox<ZendHashTable>> {
@@ -107,12 +119,20 @@ fn header_case(name: &[u8]) -> String {
 
 #[php_module]
 pub fn module(module: ModuleBuilder) -> ModuleBuilder {
-    module
+    let module = module
         .function(wrap_function!(hyperphp_handle_request))
+        .function(wrap_function!(hyperphp_set_route))
         .function(wrap_function!(fastcgi_finish_request))
         .function(wrap_function!(getallheaders))
         .function(wrap_function!(apache_request_headers))
-        .function(wrap_function!(apache_response_headers))
+        .function(wrap_function!(apache_response_headers));
+
+    // Only when traced: with an observer, PHP compiles every function with the observer calls.
+    #[cfg(feature = "otel")]
+    if crate::trace::enabled() {
+        return module.fcall_observer(|| crate::trace::Observer);
+    }
+    module
 }
 
 /// The module entry, for `php_module_startup`.

@@ -147,6 +147,7 @@ hyperphp [ROOT] [--listen ADDR]... [--mode auto|threads|process] [--workers N]
          [--io-threads N] [--max-requests N] [--queue-size N] [--queue-timeout 30s]
          [--body-buffer-size BYTES] [--fallback index.php] [--index index.php]
          [--worker script.php] [-c php.ini | -n] [-d name=value]... [--metrics-listen ADDR]
+         [--trace [--trace-function NAME]... [--no-default-trace-functions]]
          [--shutdown-timeout 30s] [--debug]
 ```
 
@@ -172,6 +173,47 @@ php.ini, `-n` loads none, and `-d` entries win over the php.ini.
 
 The worker measures the queue time with the monotonic clock of the machine, the same in every
 process. A request whose client goes away before its response counts in no total.
+
+## Traces
+
+`--trace` records an OpenTelemetry trace of each PHP request, and exports it with OTLP over HTTP
+(protobuf, or JSON with `OTEL_EXPORTER_OTLP_PROTOCOL=http/json`). The standard variables configure
+it:
+
+```sh
+OTEL_EXPORTER_OTLP_ENDPOINT=https://collector.example.com/otlp \
+OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer <token>" \
+hyperphp --trace public
+```
+
+The export goes over rustls with aws-lc-rs: TLS 1.3 with a post-quantum key exchange
+(X25519MLKEM768) when the collector has one. The certificates of the system are trusted
+(`SSL_CERT_FILE` and `SSL_CERT_DIR` change them, also for the static binary).
+
+The service is `hyperphp` unless `OTEL_SERVICE_NAME` names it. `OTEL_TRACES_SAMPLER` and
+`OTEL_TRACES_SAMPLER_ARG` choose the requests to record: all of them by default, and the ones the
+client records when it sends a `traceparent`.
+
+A trace has:
+
+- the server span, `GET /index.php`, from the request to the end of its response. With a route,
+  it is named after it (`GET app_products`) and has `http.route`: Symfony's (`_route` of the main
+  request), or the one the script gives to `hyperphp_set_route('/products/{id}')`;
+- `queue`: the wait for a worker;
+- `php`: the request in PHP, with `startup` and `shutdown`, and a span for each call of the
+  traced functions, nested as they call each other. A database call has its SQL
+  (`db.query.text`), a call that throws is an error, with `exception.type`.
+
+The traced functions: PDO, `PDOStatement::execute`, mysqli, `pg_query` and the other pgsql
+queries, `curl_exec`, `Redis::*`, `RedisCluster::*`, `Memcached::*`, Predis, the request handler
+of Symfony and Laravel, and `Twig\Environment::render` (`TraceConfig::DEFAULT_FUNCTIONS`).
+`--trace-function` adds one, `function`, `Class::method` or `Class::*`; with
+`--no-default-trace-functions`, only these. A request has at most 1 000 function spans.
+
+PHP asks once per function whether to trace it: the others cost nothing. Without `--trace`, PHP
+runs without the observer. Each worker process exports its own spans, from a thread of its own;
+under a load above what the collector takes, the exporter drops spans and logs it
+(`OTEL_BSP_MAX_QUEUE_SIZE`, or sample less).
 
 ## Build
 
@@ -236,9 +278,9 @@ arguments: `-L`, `-l`, paths of `.a` files), or by default those of `php-config 
 
 | Crate | What it does |
 | --- | --- |
-| `hyperphp-sapi` | Starts PHP and runs its requests and worker scripts, without a web server. `threads` feature: PHP threads in this process. |
+| `hyperphp-sapi` | Starts PHP and runs its requests and worker scripts, without a web server. `threads` feature: PHP threads in this process. `otel` feature: the spans of the workers. |
 | `hyperphp-process` | Worker processes forked from a zygote, sharing one queue, as php-fpm. Any PHP. |
-| `hyperphp-tower` | A tower layer: the requests its resolver finds a PHP script for go to PHP, the others to the next service. `metrics` feature: the metrics above, in a `prometheus-client` registry (`PhpMetrics`, `PhpLayer::metrics`). |
+| `hyperphp-tower` | A tower layer: the requests its resolver finds a PHP script for go to PHP, the others to the next service. `metrics` feature: the metrics above, in a `prometheus-client` registry (`PhpMetrics`, `PhpLayer::metrics`). `otel` feature: the traces above (`otel::install`, `PoolBuilder::trace`). |
 | `hyperphp` | The server binary, built on `hyperphp-tower`. |
 
 ```rust

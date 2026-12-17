@@ -87,6 +87,20 @@ pub struct Config {
     #[arg(long, value_name = "ADDRESS")]
     pub metrics_listen: Option<ListenAddr>,
 
+    /// Record OpenTelemetry traces of the PHP requests, exported with OTLP over HTTP as the
+    /// `OTEL_*` variables configure it (`OTEL_EXPORTER_OTLP_ENDPOINT`...).
+    #[arg(long)]
+    pub trace: bool,
+
+    /// A PHP function with a span of its own in the traces, in addition to the default ones:
+    /// `function`, `Class::method` or `Class::*`. Repeatable.
+    #[arg(long, value_name = "FUNCTION")]
+    pub trace_function: Vec<String>,
+
+    /// Only the functions of `--trace-function` get a span, not the default ones.
+    #[arg(long)]
+    pub no_default_trace_functions: bool,
+
     /// Time given to in flight requests on a graceful stop.
     #[arg(long, value_parser = parse_duration, default_value = "30s")]
     pub shutdown_timeout: Duration,

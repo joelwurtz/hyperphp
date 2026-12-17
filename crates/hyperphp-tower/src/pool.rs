@@ -14,7 +14,7 @@ use hyperphp_sapi::{
 /// The PHP workers of the process: threads or worker processes. Cloning it gives another handle
 /// to the same workers.
 #[derive(Clone)]
-pub struct Pool(Arc<Backend>);
+pub struct Pool(Arc<Backend>, bool);
 
 impl std::fmt::Debug for Pool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -156,12 +156,22 @@ impl PoolBuilder {
         Ok(WorkerOptions { script })
     }
 
+    /// Records the OpenTelemetry traces of the requests (`otel` feature): a [`PhpLayer`](crate::PhpLayer)
+    /// gives the workers the span of each request it traces, and they record theirs under it.
+    /// The spans go to the tracer provider of each process, as [`otel::install`](crate::otel::install)
+    /// sets it.
+    #[cfg(feature = "otel")]
+    pub fn trace(mut self, config: hyperphp_sapi::TraceConfig) -> Self {
+        self.engine.trace = Some(config);
+        self
+    }
+
     /// Starts PHP and its threads in this process. PHP must be thread safe (ZTS).
     #[cfg(feature = "threads")]
     pub fn start_threads(self) -> Result<Pool, PoolError> {
         let options = self.options()?;
         let pool = hyperphp_sapi::threads::ThreadPool::start(&self.engine, self.workers, self.queue_size, options)?;
-        Ok(Pool(Arc::new(Backend::Threads(pool))))
+        Ok(Pool(Arc::new(Backend::Threads(pool)), self.engine.trace.is_some()))
     }
 
     /// Starts the zygote and the worker processes. The binary must call
@@ -169,6 +179,7 @@ impl PoolBuilder {
     #[cfg(feature = "process")]
     pub fn start_process(self) -> Result<Pool, PoolError> {
         let options = self.options()?;
+        let traced = self.engine.trace.is_some();
         let pool = hyperphp_process::ProcessPool::start(hyperphp_process::ProcessPoolConfig {
             workers: self.workers,
             io_threads: self.io_threads,
@@ -177,7 +188,7 @@ impl PoolBuilder {
             options,
             max_requests: self.max_requests,
         })?;
-        Ok(Pool(Arc::new(Backend::Process(pool))))
+        Ok(Pool(Arc::new(Backend::Process(pool)), traced))
     }
 
     /// Starts the workers in `mode`.
@@ -196,6 +207,11 @@ impl PoolBuilder {
 impl Pool {
     pub fn builder() -> PoolBuilder {
         PoolBuilder::default()
+    }
+
+    /// The workers record the traces of the requests ([`PoolBuilder::trace`]).
+    pub fn traced(&self) -> bool {
+        self.1
     }
 
     pub fn mode(&self) -> Mode {

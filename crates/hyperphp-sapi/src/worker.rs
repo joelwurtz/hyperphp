@@ -32,6 +32,7 @@ use crate::{
     lifecycle,
     request::{Job, RequestBody, RequestInfo, ResponseHead, ResponseWriter, ServerVars, monotonic_ns},
     sapi::{Context, starting},
+    trace,
 };
 
 /// A worker script that stops before it served a request fails to boot: wait that long before
@@ -140,6 +141,7 @@ pub fn work(jobs: &Arc<dyn JobSource>, options: &WorkerOptions) {
 /// `context` must stay alive and in place until [`uninstall`], or another `install`, after the
 /// SAPI was deactivated.
 unsafe fn install(context: &mut Context) {
+    trace::start(&context.info);
     if context.info.queued_at != 0 {
         let waited = monotonic_ns().saturating_sub(context.info.queued_at);
         context.writer.set_queue_time(Duration::from_nanos(waited));
@@ -194,8 +196,9 @@ fn run_request(mut context: Box<Context>) {
     unsafe { install(&mut context) };
 
     // SAFETY: the request info and the server context of this thread are set.
-    let started =
-        starting(|| try_catch(|| unsafe { php_request_startup() } == ZEND_RESULT_CODE_SUCCESS).unwrap_or(false));
+    let started = trace::phase("startup", || {
+        starting(|| try_catch(|| unsafe { php_request_startup() } == ZEND_RESULT_CODE_SUCCESS).unwrap_or(false))
+    });
 
     if !started {
         tracing::error!("PHP request start up failed");
@@ -212,7 +215,10 @@ fn run_request(mut context: Box<Context>) {
     }
 
     // SAFETY: a request was started on this thread, or failed to start: both need the shut down.
-    let _ = try_catch(|| unsafe { php_request_shutdown(ptr::null_mut()) });
+    trace::phase("shutdown", || {
+        let _ = try_catch(|| unsafe { php_request_shutdown(ptr::null_mut()) });
+    });
+    trace::finish();
     uninstall();
     crate::env::reset();
 
@@ -313,6 +319,8 @@ fn run_worker_script(jobs: &Arc<dyn JobSource>, script: &WorkerScript) {
 
         // SAFETY: the script request was started, or failed to start: both need the shut down.
         let _ = try_catch(|| unsafe { php_request_shutdown(ptr::null_mut()) });
+        // A request the script ended with a fatal error.
+        trace::finish();
         uninstall();
         crate::env::reset();
         lifecycle::worker_script_end();
@@ -366,6 +374,7 @@ fn boot_context(script: &WorkerScript) -> Box<Context> {
                 .map_or(0.0, |d| d.as_secs_f64()),
             head_only: false,
             queued_at: 0,
+            trace: None,
         },
         server_vars,
         body: RequestBody::Empty,
@@ -444,10 +453,11 @@ unsafe fn finish(context: &mut Context) {
 /// A request of the worker script is active on this thread, for `state.current`.
 unsafe fn end_request(state: &mut WorkerState) {
     // SAFETY: guaranteed by the caller.
-    unsafe {
+    trace::phase("shutdown", || unsafe {
         lifecycle::worker_request_shutdown();
         restore_ini(&mut state.boot_ini);
-    }
+    });
+    trace::finish();
     state.active = false;
 }
 
@@ -509,7 +519,7 @@ pub fn handle_request(handler: &ZendCallable) -> bool {
         // lives until the next call or the end of the script.
         let started = unsafe {
             install(&mut state.current);
-            starting(|| lifecycle::worker_request_startup())
+            trace::phase("startup", || starting(|| lifecycle::worker_request_startup()))
         };
         state.active = true;
 
