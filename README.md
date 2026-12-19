@@ -279,7 +279,7 @@ PHP_EXTENSIONS=ctype,mbstring,pdo_mysql PHP_VERSION=8.4 PHP_ZTS=1 ./build-static
   version of PHP. `PHP_ZTS=1` builds a thread safe PHP, for `threads` mode:
   `dist/hyperphp-zts-linux-<arch>`.
 - Zig, which spc uses to build PHP, links the binary as well: with its musl, and its libc++ for
-  the C++ of ICU (`intl`).
+  the C++ of ICU (`intl`). It also builds the C of the crates (`aws-lc-sys` for TLS).
 - spc downloads most sources through the GitHub API, which allows 60 requests an hour without a
   token: set `GITHUB_TOKEN`.
 - The extensions are built in: such a binary cannot load a shared extension (`extension=`, `dl()`,

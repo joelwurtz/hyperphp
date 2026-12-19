@@ -56,18 +56,33 @@ zig_dir=$spc_dir/pkgroot/$arch-linux/zig
 cpu_model=$zig_dir/lib/$arch-linux-musl/libclang_rt.cpu_model.a
 
 # Zig links the binary as it built PHP: with its musl, and its libc++ for the C++ of ICU
-# (`-lstdc++`), instead of those of the system. Its musl replaces the one of Rust.
+# (`-lstdc++`), instead of those of the system. Its musl replaces the one of Rust. It also builds
+# the C of the crates (hyperphp-sapi, aws-lc-sys), which has no other compiler for musl. cc-rs
+# passes the Rust target (`--target=x86_64-unknown-linux-musl`), which Zig does not know: drop it.
 linker=$spc_dir/linker-$arch
-printf '#!/bin/sh\nexec "%s" cc -target %s "$@"\n' "$zig_dir/zig" "$SPC_TARGET" > "$linker"
+cat > "$linker" <<EOF
+#!/bin/sh
+for arg; do
+  shift
+  case \$arg in --target=*) ;; *) set -- "\$@" "\$arg" ;; esac
+done
+exec "$zig_dir/zig" cc -target $SPC_TARGET "\$@"
+EOF
 chmod +x "$linker"
+archiver=$spc_dir/ar-$arch
+printf '#!/bin/sh\nexec "%s" ar "$@"\n' "$zig_dir/zig" > "$archiver"
+chmod +x "$archiver"
 target=$arch-unknown-linux-musl
 target_env=$(echo "$target" | tr 'a-z-' 'A-Z_')
+target_cc=$(echo "$target" | tr '-' '_')
 
 musl_cargo() {
   env PHP_CONFIG="$spc_dir/buildroot/bin/php-config" \
     HYPERPHP_PHP_LIBS="$libs $cpu_model" \
     CARGO_TARGET_DIR="$target_dir" \
     "CARGO_TARGET_${target_env}_LINKER=$linker" \
+    "CC_${target_cc}=$linker" \
+    "AR_${target_cc}=$archiver" \
     "CARGO_TARGET_${target_env}_RUSTFLAGS=-C link-self-contained=no" \
     cargo "$@" --release --target "$target"
 }
