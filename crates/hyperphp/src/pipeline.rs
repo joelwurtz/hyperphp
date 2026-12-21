@@ -21,7 +21,8 @@ use crate::{
 pub struct HttpOptions {
     pub trusted_proxies: Option<TrustedProxies>,
     pub access_log: Option<AccessLog>,
-    pub compress: bool,
+    /// Compress the responses, at these levels.
+    pub compress: Option<compress::Levels>,
     pub sendfile: Option<Sendfile>,
 }
 
@@ -42,8 +43,8 @@ pub async fn call(
         .map(|log| log.start_request(&request, info.client()));
     request.extensions_mut().insert(info);
     let encoding = match options.compress {
-        true => Encoding::accepted(request.method(), request.headers()),
-        false => Encoding::Identity,
+        Some(_) => Encoding::accepted(request.method(), request.headers()),
+        None => Encoding::Identity,
     };
 
     let file = options.sendfile.as_ref().map(|sendfile| sendfile.prepare(&mut request));
@@ -54,8 +55,8 @@ pub async fn call(
         response = sendfile.respond(response, file).await;
     }
 
-    if options.compress {
-        response = compress::encode(response, encoding);
+    if let Some(levels) = options.compress {
+        response = compress::encode(response, encoding, levels);
     }
 
     Ok(match log {

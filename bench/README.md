@@ -48,6 +48,29 @@ How to read it:
 Every server serves all its clients: with a script that sleeps 10 ms (`sleep.php`, 256 clients),
 each one answers about 1 600 requests per second, the most 16 workers can do.
 
+### Compression
+
+`COMPRESS=1` makes every server compress, and the client accept `br, gzip` (or `ACCEPT_ENCODING`):
+hyperphp with `--compress` (brotli 1, gzip 1, its defaults), FrankenPHP with
+`encode zstd br gzip`, nginx with `gzip_comp_level 1` (it has no brotli module here, it sends
+gzip). `json.php` (12 KB of JSON), 128 clients, worker mode, in one session. These PHPs differ
+from the table above (PHP 8.5.14 for php-fpm and hyperphp process, 8.5.13 ZTS for hyperphp
+threads, 8.6.0 in FrankenPHP 1.14.1): compare each server with itself.
+
+| `json.php`, requests per second | nginx + php-fpm | FrankenPHP worker | hyperphp process worker | hyperphp threads worker |
+|---|---|---|---|---|
+| no compression (12 336 bytes) | 42 648 | 51 542 | 73 228 | **78 921** |
+| gzip (2 391 bytes for hyperphp) | 36 436 | 35 873 | **60 891** | 59 313 |
+| brotli, gzip for nginx (1 542 bytes for hyperphp) | 36 088 | 17 465 | **49 296** | 47 425 |
+
+- gzip costs hyperphp about 20 % of its requests, as nginx; brotli 1 about 35 %, for a body a
+  third smaller than gzip's. FrankenPHP loses two thirds with brotli: Caddy's encoder runs at a
+  higher quality.
+- `http.compress: {brotli: 4, gzip: 6}` compresses more, for fewer requests: brotli 4 gives
+  935 bytes and about 32 000 requests per second on this machine.
+- The encoders are flate2 with zlib-rs, and the brotli crate: with miniz_oxide, gzip served
+  37 000 requests per second.
+
 ## Setup
 
 PHP 8.6.0 with its embed SAPI, built twice: NTS (with php-fpm) and ZTS.

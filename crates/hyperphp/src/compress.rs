@@ -13,6 +13,23 @@ use http_body_util::BodyExt;
 use hyperphp_tower::{BoxError, ResponseBody};
 use mime::Mime;
 
+/// The levels of the encoders: the fastest by default. Brotli 1 is still smaller than gzip 6 on
+/// JSON; each level above costs requests per second for a few percent of bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Levels {
+    /// 0 to 11.
+    pub brotli: u32,
+    /// 1 to 9.
+    pub gzip: u32,
+}
+
+impl Default for Levels {
+    fn default() -> Self {
+        Self { brotli: 1, gzip: 1 }
+    }
+}
+
 /// Smaller bodies are sent as they are: the headers of the encoding would weigh more.
 const MIN_SIZE: u64 = 64;
 
@@ -67,16 +84,23 @@ impl Encoding {
 }
 
 /// `response`, encoded with `encoding` when its body is worth it.
-pub fn encode(response: Response<ResponseBody>, encoding: Encoding) -> Response<ResponseBody> {
+pub fn encode(response: Response<ResponseBody>, encoding: Encoding, levels: Levels) -> Response<ResponseBody> {
     if encoding == Encoding::Identity || !worth_it(&response) {
         return response;
     }
 
     let (mut parts, body) = response.into_parts();
     let encoder = match encoding {
-        Encoding::Gzip => Encoder::Gzip(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast())),
-        // Quality 4: close to gzip in time, smaller.
-        Encoding::Br => Encoder::Br(Box::new(brotli::CompressorWriter::new(Vec::new(), 4096, 4, 22))),
+        Encoding::Gzip => Encoder::Gzip(Box::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::new(levels.gzip.clamp(1, 9)),
+        ))),
+        Encoding::Br => Encoder::Br(Box::new(brotli::CompressorWriter::new(
+            Vec::new(),
+            4096,
+            levels.brotli.min(11),
+            22,
+        ))),
         Encoding::Identity => unreachable!("returned above"),
     };
 
@@ -220,7 +244,7 @@ fn parse_quality(value: &str) -> Option<u16> {
 }
 
 enum Encoder {
-    Gzip(flate2::write::GzEncoder<Vec<u8>>),
+    Gzip(Box<flate2::write::GzEncoder<Vec<u8>>>),
     Br(Box<brotli::CompressorWriter<Vec<u8>>>),
 }
 
@@ -243,7 +267,7 @@ impl Encoder {
 
     fn finish(self) -> io::Result<Vec<u8>> {
         match self {
-            Self::Gzip(e) => e.finish(),
+            Self::Gzip(e) => (*e).finish(),
             Self::Br(mut e) => {
                 e.flush()?;
                 Ok(e.into_inner())
@@ -357,7 +381,7 @@ mod tests {
     fn encodes_and_decodes() {
         let text = "hello world, hello world, hello world, hello world, hello world, hello world";
         for encoding in [Encoding::Br, Encoding::Gzip] {
-            let encoded = encode(response(text, "text/plain"), encoding);
+            let encoded = encode(response(text, "text/plain"), encoding, Levels::default());
             assert_eq!(encoded.headers()[header::VARY], "accept-encoding");
             let body = futures_block(encoded.into_body());
             let decoded = match encoding {
@@ -375,9 +399,9 @@ mod tests {
             assert_eq!(decoded, text);
         }
 
-        let small = encode(response("tiny", "text/plain"), Encoding::Gzip);
+        let small = encode(response("tiny", "text/plain"), Encoding::Gzip, Levels::default());
         assert!(!small.headers().contains_key(header::CONTENT_ENCODING));
-        let png = encode(response(text, "image/png"), Encoding::Gzip);
+        let png = encode(response(text, "image/png"), Encoding::Gzip, Levels::default());
         assert!(!png.headers().contains_key(header::CONTENT_ENCODING));
     }
 

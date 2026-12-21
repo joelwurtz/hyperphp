@@ -195,6 +195,10 @@ pub struct Config {
     #[arg(long)]
     pub compress: bool,
 
+    /// The levels of `http.compress` in the configuration file.
+    #[arg(skip)]
+    pub compress_levels: crate::compress::Levels,
+
     /// Send the file a PHP response names in `X-Sendfile`, from a directory of `--sendfile-root`
     /// (the document root by default). PHP gets `X-Sendfile-Type: X-Sendfile`, as Symfony's
     /// `BinaryFileResponse` reads it.
@@ -380,7 +384,14 @@ impl Config {
         take!(body_buffer_size, file.http.body_buffer_size);
         take!(header_read_timeout, file.http.header_read_timeout);
         self.trusted_proxies = file.http.trusted_proxies;
-        self.compress |= file.http.compress.unwrap_or(false);
+        match file.http.compress {
+            Some(file::Compress::Enabled(enabled)) => self.compress |= enabled,
+            Some(file::Compress::Levels(levels)) => {
+                self.compress = true;
+                self.compress_levels = levels;
+            }
+            None => {}
+        }
         self.sendfile_config = file.http.sendfile.map(|mut sendfile| {
             sendfile.roots = sendfile.roots.into_iter().map(path).collect();
             sendfile

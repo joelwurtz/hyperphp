@@ -39,6 +39,14 @@ pub struct FileConfig {
     pub debug: Option<bool>,
 }
 
+/// `compress: true`, or with the levels: `compress: {brotli: 4, gzip: 6}`.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum Compress {
+    Enabled(bool),
+    Levels(crate::compress::Levels),
+}
+
 /// `watch: [src, config]`, or with what to ignore.
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
@@ -136,7 +144,7 @@ pub struct Http {
     #[serde(deserialize_with = "units::duration")]
     pub header_read_timeout: Option<Duration>,
     pub trusted_proxies: Option<crate::proxy::TrustedProxiesConfig>,
-    pub compress: Option<bool>,
+    pub compress: Option<Compress>,
     pub sendfile: Option<crate::sendfile::SendfileConfig>,
 }
 

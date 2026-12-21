@@ -40,6 +40,16 @@ FRANKENPHP_ENV=${FRANKENPHP_ENV:-GOMAXPROCS=$((2 * $(taskset -c "$SERVER_CPUS" n
 read -r -a FRANKENPHP_ENV <<< "$FRANKENPHP_ENV"
 # More hyperphp options, as `-d opcache.jit=tracing`.
 read -r -a HYPERPHP_ARGS <<< "${HYPERPHP_ARGS:-}"
+# COMPRESS=1: every server compresses its responses, and the client accepts brotli and gzip.
+COMPRESS=${COMPRESS:-}
+if [ -n "$COMPRESS" ]; then
+  HYPERPHP_ARGS+=(--compress)
+  NGINX_GZIP="gzip on; gzip_comp_level 1; gzip_types application/json text/plain;"
+  CADDY_ENCODE="encode zstd br gzip"
+else
+  NGINX_GZIP=""
+  CADDY_ENCODE=""
+fi
 NGINX_CONF_DIR=${NGINX_CONF_DIR:-/etc/nginx}
 
 SERVERS=${SERVERS:-nginx-fpm frankenphp frankenphp-worker hyperphp-threads hyperphp-threads-worker hyperphp-process hyperphp-process-worker}
@@ -67,6 +77,7 @@ events { worker_connections 4096; }
 http {
     access_log off;
     include $NGINX_CONF_DIR/mime.types;
+    $NGINX_GZIP
     client_body_temp_path $RUN/nginx/body;
     fastcgi_temp_path $RUN/nginx/fastcgi;
     proxy_temp_path $RUN/nginx/proxy;
@@ -97,6 +108,7 @@ EOF
 
 http://127.0.0.1:$PORT {
 	root * $APP_ROOT
+	$CADDY_ENCODE
 	php_server
 }
 EOF
@@ -114,6 +126,7 @@ EOF
 
 http://127.0.0.1:$PORT {
 	root * $APP_ROOT
+	$CADDY_ENCODE
 	php_server {
 		worker {
 			file $FP_WORKER
@@ -192,6 +205,7 @@ measure() {
   local server=$1 route=$2 concurrency=$3
   local url="http://127.0.0.1:$PORT$route"
   local client=(taskset -c "$CLIENT_CPUS" oha --no-tui -c "$concurrency")
+  [ -n "$COMPRESS" ] && client+=(-H "Accept-Encoding: ${ACCEPT_ENCODING:-br, gzip}")
 
   "${client[@]}" -z "$WARMUP" --output-format quiet "$url" > /dev/null 2>&1
   "${client[@]}" -z "$DURATION" --output-format json "$url" | python3 -I -c '

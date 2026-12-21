@@ -168,13 +168,15 @@ while (hyperphp_handle_request($handler)) {
   empty for a 404).
 - Static files are served by tower-http's `ServeDir`: `Last-Modified`, ranges, `HEAD`.
 - `--compress` (`http.compress: true`) compresses the responses, of PHP and static files, with
-  brotli (quality 4) or gzip as the client prefers them in `Accept-Encoding`, brotli first at an
+  brotli or gzip as the client prefers them in `Accept-Encoding`, brotli first at an
   equal quality. Only the types worth it: text, JSON, XML, JavaScript, SVG, wasm, fonts other than
   woff; not the images, media or archives, nor `text/event-stream`, a body below 64 bytes, a 206,
   a 304, a response already encoded or with `Cache-Control: no-transform`. What PHP flushes is
   flushed compressed. A compressed response has `Vary: accept-encoding`, no `Content-Length` and no
   `Accept-Ranges`, and a weak `ETag`. A static file with a `.br` or `.gz` next to it goes as that
-  file, compressed once ahead.
+  file, compressed once ahead. Both encoders run at their fastest level by default (brotli 1,
+  gzip 1: brotli 1 is still smaller than gzip); `http.compress: {brotli: 4, gzip: 6}` compresses
+  more, for fewer requests per second (see `bench/README.md`).
 - `--sendfile` (`http.sendfile`) sends the file a PHP response names in `X-Sendfile`, from the HTTP
   thread: the PHP worker is free as soon as it answered. PHP gets `X-Sendfile-Type: X-Sendfile`
   (`$_SERVER['HTTP_X_SENDFILE_TYPE']`), so Symfony's `BinaryFileResponse` (and Laravel's
@@ -296,7 +298,7 @@ http:
   threads: 8                     # --io-threads
   body_buffer_size: 1M
   header_read_timeout: 10s
-  compress: true                 # --compress
+  compress: true                 # --compress, or {brotli: 4, gzip: 6} for the levels
   sendfile:                      # --sendfile
     header: X-Sendfile           # or X-Accel-Redirect
     roots: [/var/private]        # --sendfile-root; the document root when empty

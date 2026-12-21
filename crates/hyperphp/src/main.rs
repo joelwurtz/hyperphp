@@ -407,7 +407,7 @@ fn http_options(config: &Config, root: &std::path::Path) -> Result<pipeline::Htt
             .as_ref()
             .map(access_log::AccessLog::start)
             .transpose()?,
-        compress: config.compress,
+        compress: config.compress.then_some(config.compress_levels),
         sendfile: config
             .sendfile_config
             .as_ref()
