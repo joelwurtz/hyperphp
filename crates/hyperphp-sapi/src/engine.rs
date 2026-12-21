@@ -44,6 +44,10 @@ pub struct EngineConfig {
     /// Sample the stacks of the requests ([`profile`](crate::profile), `otel` feature, ignored
     /// without).
     pub profile: bool,
+    /// Give the server the route of Symfony of every request, not only of the traced ones
+    /// (`otel` feature, ignored without): for metrics by route. PHP then runs with an observer, of
+    /// `HttpKernel::handle` only.
+    pub routes: bool,
 }
 
 /// What the workers record in the trace of a request.
@@ -136,6 +140,10 @@ impl Engine {
         #[cfg(feature = "otel")]
         if let Some(trace) = &config.trace {
             crate::trace::configure(&trace.functions);
+        }
+        #[cfg(feature = "otel")]
+        if config.routes {
+            crate::trace::report_routes();
         }
 
         let mut module = Box::new(sapi::build_module()?);

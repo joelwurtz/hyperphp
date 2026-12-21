@@ -14,7 +14,14 @@ use hyperphp_sapi::{
 /// The PHP workers of the process: threads or worker processes. Cloning it gives another handle
 /// to the same workers.
 #[derive(Clone)]
-pub struct Pool(Arc<Backend>, bool);
+pub struct Pool(Arc<Backend>, Recorded);
+
+/// What a [`PhpLayer`](crate::PhpLayer) records of the requests of a pool.
+#[derive(Debug, Clone, Copy)]
+struct Recorded {
+    traced: bool,
+    metered: bool,
+}
 
 impl std::fmt::Debug for Pool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -62,6 +69,7 @@ pub struct PoolBuilder {
     attached_threads: usize,
     queue_size: usize,
     export_logs: bool,
+    export_metrics: bool,
 }
 
 impl Default for PoolBuilder {
@@ -76,6 +84,7 @@ impl Default for PoolBuilder {
             attached_threads: 0,
             queue_size: 1024,
             export_logs: false,
+            export_metrics: false,
         }
     }
 }
@@ -187,12 +196,30 @@ impl PoolBuilder {
         self
     }
 
+    /// Records the OpenTelemetry metrics of the requests (`otel` feature): a [`PhpLayer`](crate::PhpLayer)
+    /// counts every request, traced or not, with the meter provider of this process, as
+    /// [`otel::install_metrics`](crate::otel::install_metrics) sets it. The workers give it the
+    /// route of each request, from Symfony or `hyperphp_set_route()`.
+    #[cfg(feature = "otel")]
+    pub fn export_metrics(mut self) -> Self {
+        self.export_metrics = true;
+        self.engine.routes = true;
+        self
+    }
+
+    fn recorded(&self) -> Recorded {
+        Recorded {
+            traced: self.engine.trace.is_some(),
+            metered: self.export_metrics,
+        }
+    }
+
     /// Starts PHP and its threads in this process. PHP must be thread safe (ZTS).
     #[cfg(feature = "threads")]
     pub fn start_threads(self) -> Result<Pool, PoolError> {
         let options = self.options()?;
         let pool = hyperphp_sapi::threads::ThreadPool::start(&self.engine, self.workers, self.queue_size, options)?;
-        Ok(Pool(Arc::new(Backend::Threads(pool)), self.engine.trace.is_some()))
+        Ok(Pool(Arc::new(Backend::Threads(pool)), self.recorded()))
     }
 
     /// Starts the zygote and the worker processes. The binary must call
@@ -200,7 +227,7 @@ impl PoolBuilder {
     #[cfg(feature = "process")]
     pub fn start_process(self) -> Result<Pool, PoolError> {
         let options = self.options()?;
-        let traced = self.engine.trace.is_some();
+        let recorded = self.recorded();
         let pool = hyperphp_process::ProcessPool::start(hyperphp_process::ProcessPoolConfig {
             workers: self.workers,
             io_threads: self.io_threads,
@@ -210,7 +237,7 @@ impl PoolBuilder {
             max_requests: self.max_requests,
             export_logs: self.export_logs,
         })?;
-        Ok(Pool(Arc::new(Backend::Process(pool)), traced))
+        Ok(Pool(Arc::new(Backend::Process(pool)), recorded))
     }
 
     /// Starts the workers in `mode`.
@@ -233,7 +260,12 @@ impl Pool {
 
     /// The workers record the traces of the requests ([`PoolBuilder::trace`]).
     pub fn traced(&self) -> bool {
-        self.1
+        self.1.traced
+    }
+
+    /// The requests are counted in the metrics ([`PoolBuilder::export_metrics`]).
+    pub fn metered(&self) -> bool {
+        self.1.metered
     }
 
     pub fn mode(&self) -> Mode {

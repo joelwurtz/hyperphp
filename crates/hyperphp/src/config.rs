@@ -126,6 +126,13 @@ pub struct Config {
     #[arg(long)]
     pub export_logs: bool,
 
+    /// Send the metrics of the requests with OTLP, every `OTEL_METRIC_EXPORT_INTERVAL` (60 s):
+    /// their duration by route and status, as the conventions of OpenTelemetry name them, the
+    /// requests in flight, the wait for a worker and the workers busy. Every request counts,
+    /// whether its trace is sampled or not.
+    #[arg(long)]
+    pub export_metrics: bool,
+
     /// Time given to in flight requests on a graceful stop.
     #[arg(long, value_parser = parse_duration, default_value = "30s")]
     pub shutdown_timeout: Duration,

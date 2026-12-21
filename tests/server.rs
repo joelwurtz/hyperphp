@@ -1266,18 +1266,20 @@ fn unreadable_script_is_forbidden() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// An OTLP collector, over HTTP with JSON: keeps the spans and the log records it receives. It is
-/// a Sentry project too: keeps the envelopes.
+/// An OTLP collector, over HTTP with JSON: keeps the spans, the log records and the metrics it
+/// receives. It is a Sentry project too: keeps the envelopes.
 struct Collector {
     port: u16,
     spans: Arc<Mutex<Vec<serde_json::Value>>>,
     logs: Arc<Mutex<Vec<serde_json::Value>>>,
+    metrics: Arc<Mutex<Vec<serde_json::Value>>>,
     envelopes: Arc<Mutex<Vec<String>>>,
 }
 
 struct Received {
     spans: Arc<Mutex<Vec<serde_json::Value>>>,
     logs: Arc<Mutex<Vec<serde_json::Value>>>,
+    metrics: Arc<Mutex<Vec<serde_json::Value>>>,
     envelopes: Arc<Mutex<Vec<String>>>,
 }
 
@@ -1287,11 +1289,13 @@ impl Collector {
         let port = listener.local_addr().unwrap().port();
         let spans = Arc::new(Mutex::new(Vec::new()));
         let logs = Arc::new(Mutex::new(Vec::new()));
+        let metrics = Arc::new(Mutex::new(Vec::new()));
         let envelopes = Arc::new(Mutex::new(Vec::new()));
 
         let received = Arc::new(Received {
             spans: spans.clone(),
             logs: logs.clone(),
+            metrics: metrics.clone(),
             envelopes: envelopes.clone(),
         });
         std::thread::spawn(move || {
@@ -1305,12 +1309,18 @@ impl Collector {
             port,
             spans,
             logs,
+            metrics,
             envelopes,
         }
     }
 
     fn serve(stream: TcpStream, received: &Received) {
-        let Received { spans, logs, envelopes } = received;
+        let Received {
+            spans,
+            logs,
+            metrics,
+            envelopes,
+        } = received;
         let mut reader = BufReader::new(stream.try_clone().unwrap());
         let mut stream = stream;
         loop {
@@ -1359,6 +1369,14 @@ impl Collector {
                     logs.lock()
                         .unwrap()
                         .extend(scope["logRecords"].as_array().unwrap().iter().cloned());
+                }
+            }
+            for resource in request["resourceMetrics"].as_array().into_iter().flatten() {
+                for scope in resource["scopeMetrics"].as_array().unwrap() {
+                    metrics
+                        .lock()
+                        .unwrap()
+                        .extend(scope["metrics"].as_array().unwrap().iter().cloned());
                 }
             }
             stream
@@ -1414,6 +1432,28 @@ impl Collector {
         chunks
     }
 
+    /// The data points of the last export of the metric `name` with a point that `found` accepts,
+    /// once there is one.
+    fn wait_metric(&self, name: &str, found: impl Fn(&serde_json::Value) -> bool) -> Vec<serde_json::Value> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let points = (self.metrics.lock().unwrap().iter().rev())
+                .filter(|metric| metric["name"] == name)
+                .map(|metric| {
+                    let data = ["histogram", "sum", "gauge"].iter().find_map(|kind| metric.get(*kind));
+                    data.and_then(|data| data["dataPoints"].as_array())
+                        .cloned()
+                        .unwrap_or_default()
+                })
+                .find(|points| points.iter().any(&found));
+            match points {
+                Some(points) => return points,
+                None if Instant::now() > deadline => return Vec::new(),
+                None => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+    }
+
     fn trace(&self, trace_id: &str) -> Vec<serde_json::Value> {
         let spans = self.spans.lock().unwrap();
         spans.iter().filter(|s| s["traceId"] == trace_id).cloned().collect()
@@ -1450,6 +1490,73 @@ fn traced_server(mode: &str, collector: &Collector, args: &[&str]) -> Server {
             ("OTEL_BLRP_SCHEDULE_DELAY", "50"),
         ],
     )
+}
+
+/// A number of OTLP JSON: a 64-bit integer is a string.
+fn number(value: &serde_json::Value) -> Option<f64> {
+    value.as_f64().or_else(|| value.as_str()?.parse().ok())
+}
+
+#[test]
+fn metrics_count_every_request_by_route_without_traces() {
+    for mode in modes() {
+        let collector = Collector::start();
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/root");
+        let endpoint = collector.endpoint();
+        let server = Server::start_with_env(
+            &root,
+            mode,
+            &["--workers", "1", "--export-metrics"],
+            &[
+                ("OTEL_EXPORTER_OTLP_ENDPOINT", &endpoint),
+                ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json"),
+                ("OTEL_METRIC_EXPORT_INTERVAL", "100"),
+            ],
+        );
+
+        for _ in 0..2 {
+            assert_eq!(server.get("/trace.php").text().unwrap(), "handled", "{mode}");
+        }
+        assert_eq!(server.get("/status.php?code=503").status(), 503, "{mode}");
+
+        // The route of Symfony, without a trace.
+        let route = |point: &serde_json::Value| attribute(point, "http.route");
+        let points = collector.wait_metric("http.server.request.duration", |point| {
+            route(point).as_deref() == Some("app_trace") && number(&point["count"]) == Some(2.0)
+        });
+        let handled = points.iter().find(|point| route(point).as_deref() == Some("app_trace"));
+        let handled = handled.unwrap_or_else(|| panic!("{mode}: {points:#?}"));
+        assert_eq!(attribute(handled, "http.request.method").as_deref(), Some("GET"));
+        assert_eq!(attribute(handled, "url.scheme").as_deref(), Some("http"));
+        assert_eq!(attribute(handled, "http.response.status_code").as_deref(), Some("200"));
+        assert_eq!(attribute(handled, "error.type"), None, "{mode}");
+
+        let failed = points
+            .iter()
+            .find(|point| attribute(point, "http.response.status_code").as_deref() == Some("503"));
+        let failed = failed.unwrap_or_else(|| panic!("{mode}: {points:#?}"));
+        assert_eq!(route(failed), None, "{mode}: no route without Symfony");
+        assert_eq!(attribute(failed, "error.type").as_deref(), Some("503"), "{mode}");
+        assert_eq!(number(&failed["count"]), Some(1.0), "{mode}");
+
+        let workers = collector.wait_metric("hyperphp.workers", |point| number(&point["asInt"]).is_some());
+        assert_eq!(
+            workers.first().and_then(|point| number(&point["asInt"])),
+            Some(1.0),
+            "{mode}"
+        );
+        let active = collector.wait_metric("http.server.active_requests", |point| {
+            number(&point["asInt"]) == Some(0.0)
+        });
+        assert!(!active.is_empty(), "{mode}: no request in flight once answered");
+        let queue = collector.wait_metric("hyperphp.queue.duration", |point| number(&point["count"]) == Some(3.0));
+        assert!(!queue.is_empty(), "{mode}: the wait of the 3 requests");
+
+        assert!(
+            collector.spans.lock().unwrap().is_empty(),
+            "{mode}: no trace without --trace"
+        );
+    }
 }
 
 #[test]

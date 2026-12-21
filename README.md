@@ -149,7 +149,7 @@ hyperphp [ROOT] [--listen ADDR]... [--mode auto|threads|process] [--workers N]
          [--worker script.php] [-c php.ini | -n] [-d name=value]... [--metrics-listen ADDR]
          [--trace [--trace-function NAME]... [--no-default-trace-functions]
                   [--trace-sample RULE]... [--trace-redact-query NAME]...]
-         [--export-logs] [--profile] [--shutdown-timeout 30s] [--debug]
+         [--export-logs] [--export-metrics] [--profile] [--shutdown-timeout 30s] [--debug]
 ```
 
 `--listen` and `--metrics-listen` take `host:port`, `:port` or `unix:/path`.
@@ -174,6 +174,24 @@ php.ini, `-n` loads none, and `-d` entries win over the php.ini.
 
 The worker measures the queue time with the monotonic clock of the machine, the same in every
 process. A request whose client goes away before its response counts in no total.
+
+`--export-metrics` sends metrics with OTLP instead, with the same variables as the traces
+(`OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` for another endpoint), every `OTEL_METRIC_EXPORT_INTERVAL`
+milliseconds (60 000), cumulative unless `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta`.
+They count every request, whether `--trace` records it or not, and the names follow the
+conventions of OpenTelemetry for HTTP:
+
+| Metric | What it counts |
+| --- | --- |
+| `http.server.request.duration` | From the request to the end of its response (histogram), by `http.request.method`, `url.scheme`, `network.protocol.version`, `http.response.status_code`, `http.route`, and `error.type` for a 5xx. |
+| `http.server.active_requests` | PHP requests not answered yet, by method and scheme. |
+| `hyperphp.queue.duration` | How long a request waited for a free worker (histogram). |
+| `hyperphp.workers`, `hyperphp.workers.busy` | The PHP workers, and the ones running a request. |
+| `hyperphp.queue.length` | Requests waiting for a worker. |
+
+The route is the one of the traces (below): Symfony's, or the one of `hyperphp_set_route()`, so
+that a page counts once whatever its parameters. A request without one has no `http.route`. To
+read the route of Symfony, PHP runs with the observer of `HttpKernel::handle`, as with `--trace`.
 
 ## Traces
 
@@ -239,10 +257,10 @@ of Symfony and Laravel, and `Twig\Environment::render` (`TraceConfig::DEFAULT_FU
 `--trace-function` adds one, `function`, `Class::method` or `Class::*`; with
 `--no-default-trace-functions`, only these. A request has at most 1 000 function spans.
 
-PHP asks once per function whether to trace it: the others cost nothing. Without `--trace`, PHP
-runs without the observer. Each worker process exports its own spans, from a thread of its own;
-under a load above what the collector takes, the exporter drops spans and logs it
-(`OTEL_BSP_MAX_QUEUE_SIZE`, or sample less).
+PHP asks once per function whether to trace it: the others cost nothing. Without `--trace` or
+`--export-metrics`, PHP runs without the observer. Each worker process exports its own spans,
+from a thread of its own; under a load above what the collector takes, the exporter drops spans
+and logs it (`OTEL_BSP_MAX_QUEUE_SIZE`, or sample less).
 
 ## Logs
 

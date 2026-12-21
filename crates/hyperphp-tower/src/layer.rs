@@ -40,6 +40,8 @@ pub struct PhpLayer<R> {
     metrics: Option<Arc<crate::metrics::PhpMetrics>>,
     #[cfg(feature = "otel")]
     tracing: Option<Arc<crate::otel::Tracing>>,
+    #[cfg(feature = "otel")]
+    meters: Option<Arc<crate::otel::Meters>>,
 }
 
 impl<R> Clone for PhpLayer<R> {
@@ -52,15 +54,21 @@ impl<R> Clone for PhpLayer<R> {
             metrics: self.metrics.clone(),
             #[cfg(feature = "otel")]
             tracing: self.tracing.clone(),
+            #[cfg(feature = "otel")]
+            meters: self.meters.clone(),
         }
     }
 }
 
 impl<R> PhpLayer<R> {
     /// Traces the requests when the workers of `pool` do ([`PoolBuilder::trace`](crate::PoolBuilder::trace)),
-    /// with the tracer provider of the process as it is now.
+    /// with the tracer provider of the process as it is now, and counts them in the metrics when
+    /// `pool` was built for it ([`PoolBuilder::export_metrics`](crate::PoolBuilder::export_metrics)),
+    /// with its meter provider as it is now.
     pub fn new(pool: Pool, resolver: R) -> Self {
         Self {
+            #[cfg(feature = "otel")]
+            meters: pool.metered().then(|| Arc::new(crate::otel::Meters::new(&pool))),
             #[cfg(feature = "otel")]
             tracing: pool.traced().then(|| {
                 let redacted = crate::otel::DEFAULT_REDACTED_QUERY_PARAMETERS
@@ -126,6 +134,8 @@ impl<S, R> Layer<S> for PhpLayer<R> {
             metrics: self.metrics.clone(),
             #[cfg(feature = "otel")]
             tracing: self.tracing.clone(),
+            #[cfg(feature = "otel")]
+            meters: self.meters.clone(),
         }
     }
 }
@@ -140,6 +150,8 @@ pub struct PhpService<S, R> {
     metrics: Option<Arc<crate::metrics::PhpMetrics>>,
     #[cfg(feature = "otel")]
     tracing: Option<Arc<crate::otel::Tracing>>,
+    #[cfg(feature = "otel")]
+    meters: Option<Arc<crate::otel::Meters>>,
 }
 
 impl<S: Clone, R> Clone for PhpService<S, R> {
@@ -153,6 +165,8 @@ impl<S: Clone, R> Clone for PhpService<S, R> {
             metrics: self.metrics.clone(),
             #[cfg(feature = "otel")]
             tracing: self.tracing.clone(),
+            #[cfg(feature = "otel")]
+            meters: self.meters.clone(),
         }
     }
 }
@@ -194,6 +208,8 @@ where
         #[cfg(feature = "metrics")]
         let mut metrics = self.metrics.clone().map(crate::metrics::RequestMetrics::start);
         #[cfg(feature = "otel")]
+        let mut meter = (self.meters.clone()).map(|meters| crate::otel::RequestMeter::start(meters, &parts, &script));
+        #[cfg(feature = "otel")]
         let (mut span, trace) = match &self.tracing {
             Some(tracing) => {
                 let (span, trace) = crate::otel::RequestSpan::start(tracing, &parts, &script);
@@ -223,14 +239,22 @@ where
                 metrics.respond(response.status(), queue_time);
             }
             #[cfg(feature = "otel")]
-            if let Some(span) = &mut span {
-                let route = response.extensions().get::<crate::PhpRoute>();
-                span.respond(response.status(), route.map(|r| r.0.as_str()));
+            {
+                let route = response.extensions().get::<crate::PhpRoute>().map(|r| r.0.as_str());
+                if let Some(span) = &mut span {
+                    span.respond(response.status(), route);
+                }
+                if let Some(meter) = &mut meter {
+                    let queue_time = response.extensions().get::<crate::QueueTime>().map(|t| t.0);
+                    meter.respond(response.status(), route, queue_time);
+                }
             }
 
             let guard = ResponseGuard {
                 #[cfg(feature = "metrics")]
                 _metrics: metrics,
+                #[cfg(feature = "otel")]
+                _meter: meter,
                 #[cfg(feature = "otel")]
                 span,
             };
@@ -244,6 +268,8 @@ where
 struct ResponseGuard {
     #[cfg(feature = "metrics")]
     _metrics: Option<crate::metrics::RequestMetrics>,
+    #[cfg(feature = "otel")]
+    _meter: Option<crate::otel::RequestMeter>,
     #[cfg(feature = "otel")]
     span: Option<crate::otel::RequestSpan>,
 }

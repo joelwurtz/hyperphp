@@ -127,9 +127,10 @@ pub fn module(module: ModuleBuilder) -> ModuleBuilder {
         .function(wrap_function!(apache_request_headers))
         .function(wrap_function!(apache_response_headers));
 
-    // Only when traced: with an observer, PHP compiles every function with the observer calls.
+    // Only when traced, or for the routes: with an observer, PHP compiles every function with the
+    // observer calls.
     #[cfg(feature = "otel")]
-    if crate::trace::enabled() {
+    if crate::trace::observed() {
         return module.fcall_observer(|| crate::trace::Observer);
     }
     module

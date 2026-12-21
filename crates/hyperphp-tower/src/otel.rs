@@ -10,26 +10,42 @@
 //!
 //! [`install`] exports the spans with OTLP over HTTP: call it before the pool starts, so that the
 //! worker processes export theirs as well.
+//!
+//! A layer on a pool built with [`PoolBuilder::export_metrics`](crate::PoolBuilder::export_metrics)
+//! counts every request, sampled or not, with the meter provider of the process
+//! ([`install_metrics`]), as the semantic conventions of HTTP name the metrics:
+//!
+//! - `http.server.request.duration`: from the request to the end of its response, by
+//!   `http.request.method`, `url.scheme`, `network.protocol.version`, `http.response.status_code`,
+//!   `http.route` when the application gave one, and `error.type` for a 5xx;
+//! - `http.server.active_requests`: the requests not answered yet, by method and scheme;
+//! - `hyperphp.queue.duration`: the wait for a worker;
+//! - `hyperphp.workers`, `hyperphp.workers.busy`, `hyperphp.queue.length`: the pool, at each
+//!   export.
 
-use std::{sync::Arc, time::SystemTime};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant, SystemTime},
+};
 
-use http::{HeaderMap, StatusCode, Version, header, request::Parts};
+use http::{HeaderMap, Method, StatusCode, Version, header, request::Parts};
 use hyperphp_sapi::request::TraceParent;
 use opentelemetry::{
     Context, KeyValue,
     global::{self, BoxedSpan, BoxedTracer},
+    metrics::{Histogram, ObservableGauge, UpDownCounter},
     propagation::Extractor,
     trace::{Span, SpanKind, Status, TraceContextExt, Tracer},
 };
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 pub use hyperphp_process::{
-    otel::{InvalidSampleRule, SampleRule, install, install_logs, log_layer},
+    otel::{InvalidSampleRule, SampleRule, install, install_logs, install_metrics, log_layer},
     profile,
 };
 pub use hyperphp_sapi::TraceConfig;
 
-use crate::PhpScript;
+use crate::{PhpScript, Pool, PoolStats};
 
 /// The query parameters whose values the traces never have, as the semantic conventions of
 /// OpenTelemetry list them: [`PhpLayer::redact_query_parameter`](crate::PhpLayer::redact_query_parameter)
@@ -191,6 +207,148 @@ impl Drop for RequestSpan {
             ));
         }
         self.span.end();
+    }
+}
+
+/// Seconds, as the semantic conventions advise for `http.server.request.duration`.
+const DURATION_BOUNDARIES: [f64; 14] = [
+    0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0,
+];
+
+/// The instruments of the metrics of a layer, from the meter provider of the process.
+pub(crate) struct Meters {
+    duration: Histogram<f64>,
+    queue: Histogram<f64>,
+    active: UpDownCounter<i64>,
+    /// Read at each export, as long as the meter provider lives.
+    _pool: [ObservableGauge<u64>; 3],
+}
+
+impl Meters {
+    /// With the meter provider of the process as it is now.
+    pub(crate) fn new(pool: &Pool) -> Self {
+        let meter = global::meter("hyperphp");
+        let gauge =
+            |name: &'static str, unit: &'static str, description: &'static str, read: fn(&PoolStats) -> usize| {
+                let pool = pool.clone();
+                meter
+                    .u64_observable_gauge(name)
+                    .with_unit(unit)
+                    .with_description(description)
+                    .with_callback(move |observer| observer.observe(read(&pool.stats()) as u64, &[]))
+                    .build()
+            };
+        Self {
+            duration: meter
+                .f64_histogram("http.server.request.duration")
+                .with_unit("s")
+                .with_description("Duration of HTTP server requests.")
+                .with_boundaries(DURATION_BOUNDARIES.to_vec())
+                .build(),
+            queue: meter
+                .f64_histogram("hyperphp.queue.duration")
+                .with_unit("s")
+                .with_description("Time a PHP request waited for a worker.")
+                .with_boundaries(DURATION_BOUNDARIES.to_vec())
+                .build(),
+            active: meter
+                .i64_up_down_counter("http.server.active_requests")
+                .with_unit("{request}")
+                .with_description("Number of active HTTP server requests.")
+                .build(),
+            _pool: [
+                gauge("hyperphp.workers", "{worker}", "PHP workers.", |stats| stats.workers),
+                gauge(
+                    "hyperphp.workers.busy",
+                    "{worker}",
+                    "PHP workers running a request.",
+                    |stats| stats.busy,
+                ),
+                gauge(
+                    "hyperphp.queue.length",
+                    "{request}",
+                    "PHP requests waiting for a worker.",
+                    |stats| stats.queued,
+                ),
+            ],
+        }
+    }
+}
+
+/// Counts a request from its start until its response ends, or the request is dropped.
+pub(crate) struct RequestMeter {
+    meters: Arc<Meters>,
+    start: Instant,
+    /// The ones of `http.server.active_requests` first, then the ones of the response.
+    attributes: Vec<KeyValue>,
+    responded: bool,
+}
+
+/// Attributes of `http.server.active_requests`, at the start of [`RequestMeter::attributes`].
+const ACTIVE_ATTRIBUTES: usize = 2;
+
+impl RequestMeter {
+    pub(crate) fn start(meters: Arc<Meters>, parts: &Parts, script: &PhpScript) -> Self {
+        let mut attributes = Vec::with_capacity(ACTIVE_ATTRIBUTES + 4);
+        attributes.push(KeyValue::new("http.request.method", known_method(&parts.method)));
+        attributes.push(KeyValue::new("url.scheme", if script.https { "https" } else { "http" }));
+        meters.active.add(1, &attributes);
+        attributes.push(KeyValue::new(
+            "network.protocol.version",
+            protocol_version(parts.version),
+        ));
+        Self {
+            meters,
+            start: Instant::now(),
+            attributes,
+            responded: false,
+        }
+    }
+
+    /// The response started with `status`, from the application `route` when it named one: it
+    /// counts once it ends.
+    pub(crate) fn respond(&mut self, status: StatusCode, route: Option<&str>, queue_time: Option<Duration>) {
+        self.responded = true;
+        if let Some(queue_time) = queue_time {
+            self.meters.queue.record(queue_time.as_secs_f64(), &[]);
+        }
+        self.attributes
+            .push(KeyValue::new("http.response.status_code", i64::from(status.as_u16())));
+        if let Some(route) = route {
+            self.attributes.push(KeyValue::new("http.route", route.to_owned()));
+        }
+        if status.is_server_error() {
+            self.attributes
+                .push(KeyValue::new("error.type", status.as_u16().to_string()));
+        }
+    }
+}
+
+impl Drop for RequestMeter {
+    fn drop(&mut self) {
+        self.meters.active.add(-1, &self.attributes[..ACTIVE_ATTRIBUTES]);
+        // A request dropped before its response, its client gone, has no status.
+        if self.responded {
+            self.meters
+                .duration
+                .record(self.start.elapsed().as_secs_f64(), &self.attributes);
+        }
+    }
+}
+
+/// The method, or `_OTHER` for one HTTP does not define: a client chooses it.
+fn known_method(method: &Method) -> &'static str {
+    match *method {
+        Method::GET => "GET",
+        Method::HEAD => "HEAD",
+        Method::POST => "POST",
+        Method::PUT => "PUT",
+        Method::DELETE => "DELETE",
+        Method::CONNECT => "CONNECT",
+        Method::OPTIONS => "OPTIONS",
+        Method::TRACE => "TRACE",
+        Method::PATCH => "PATCH",
+        _ => "_OTHER",
     }
 }
 

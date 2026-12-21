@@ -15,7 +15,10 @@ use std::{
     cell::RefCell,
     collections::HashSet,
     ptr,
-    sync::OnceLock,
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 
@@ -41,6 +44,9 @@ const MAX_FUNCTION_SPANS: usize = 1000;
 const SYMFONY_HANDLE: &str = "symfony\\component\\httpkernel\\httpkernel::handle";
 
 static FUNCTIONS: OnceLock<Functions> = OnceLock::new();
+
+/// The route of every request goes to the server, traced or not.
+static ROUTES: AtomicBool = AtomicBool::new(false);
 
 /// The functions to observe, lower case.
 struct Functions {
@@ -75,9 +81,20 @@ pub(crate) fn configure(functions: &[String]) {
     let _ = FUNCTIONS.set(Functions { names, classes });
 }
 
+/// Gives the route of every request to the server ([`EngineConfig::routes`](crate::EngineConfig::routes)).
+/// Before PHP starts, as [`configure`].
+pub(crate) fn report_routes() {
+    ROUTES.store(true, Ordering::Relaxed);
+}
+
 /// The spans are recorded.
 pub(crate) fn enabled() -> bool {
     FUNCTIONS.get().is_some()
+}
+
+/// PHP runs with the observer: for the spans, or for the routes.
+pub(crate) fn observed() -> bool {
+    enabled() || ROUTES.load(Ordering::Relaxed)
 }
 
 /// The trace of the request running on this thread.
@@ -225,7 +242,7 @@ pub(crate) struct Observer;
 
 impl FcallObserver for Observer {
     fn should_observe(&self, info: &FcallInfo) -> bool {
-        let (Some(functions), Some(function)) = (FUNCTIONS.get(), info.function_name) else {
+        let Some(function) = info.function_name else {
             return false;
         };
         let name = match info.class_name {
@@ -233,7 +250,7 @@ impl FcallObserver for Observer {
             None => function.to_owned(),
         }
         .to_ascii_lowercase();
-        name == SYMFONY_HANDLE || functions.traced(&name)
+        name == SYMFONY_HANDLE || FUNCTIONS.get().is_some_and(|functions| functions.traced(&name))
     }
 
     fn begin(&self, execute_data: &ExecuteData) {
@@ -304,9 +321,9 @@ fn with_trace<R>(f: impl FnOnce(&mut RequestTrace) -> R) -> Option<R> {
 }
 
 /// Gives the route of the Symfony request of a call of `HttpKernel::handle` to the response, when
-/// the request is traced.
+/// the request is traced or every route is wanted.
 fn set_route(execute_data: &ExecuteData) {
-    if with_trace(|_| ()).is_none() {
+    if !ROUTES.load(Ordering::Relaxed) && with_trace(|_| ()).is_none() {
         return;
     }
     if let Some(route) = symfony_route(execute_data)

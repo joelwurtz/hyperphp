@@ -59,7 +59,8 @@ pub(crate) fn job(
 pub struct QueueTime(pub std::time::Duration);
 
 /// In the extensions of a response of PHP: the route the application named for the request
-/// (`hyperphp_set_route()`, or Symfony's route when the request is traced).
+/// (`hyperphp_set_route()`, or Symfony's route when the request is traced or the pool exports its
+/// metrics).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PhpRoute(pub String);
 

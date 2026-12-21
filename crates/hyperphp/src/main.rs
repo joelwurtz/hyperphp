@@ -122,6 +122,19 @@ fn main() -> ExitCode {
         }
     };
 
+    // Before the layer: it takes the meter provider of the process.
+    let meter = match config
+        .export_metrics
+        .then(hyperphp_tower::otel::install_metrics)
+        .transpose()
+    {
+        Ok(meter) => meter,
+        Err(err) => {
+            tracing::error!("cannot export the metrics: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
     if config.profile
         && let Err(err) = hyperphp_tower::otel::profile::Dsn::from_env()
     {
@@ -240,6 +253,9 @@ fn main() -> ExitCode {
     if let Some(logger) = logger {
         let _ = logger.shutdown();
     }
+    if let Some(meter) = meter {
+        let _ = meter.shutdown();
+    }
     if let Some(profiler) = profiler {
         profiler.shutdown();
     }
@@ -269,6 +285,9 @@ fn start_pool(config: &Config, root: &std::path::Path, mode: PoolMode) -> Result
     }
     if config.export_logs {
         pool = pool.export_logs();
+    }
+    if config.export_metrics {
+        pool = pool.export_metrics();
     }
     if config.profile {
         pool = pool.profile();

@@ -392,6 +392,7 @@ pub fn encode_zygote_config(config: &ZygoteConfig) -> Vec<u8> {
         None => e.u8(0),
     }
     e.u8(u8::from(config.engine.profile));
+    e.u8(u8::from(config.engine.routes));
     match &config.options.script {
         Some(script) => {
             e.u8(1);
@@ -429,6 +430,7 @@ pub fn decode_zygote_config(data: &[u8]) -> io::Result<ZygoteConfig> {
         }),
     };
     let profile = d.u8()? != 0;
+    let routes = d.u8()? != 0;
     let script = match d.u8()? {
         0 => None,
         _ => {
@@ -453,6 +455,7 @@ pub fn decode_zygote_config(data: &[u8]) -> io::Result<ZygoteConfig> {
             defines,
             trace,
             profile,
+            routes,
         },
         options: WorkerOptions { script },
         max_requests,

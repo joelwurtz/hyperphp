@@ -1,9 +1,10 @@
-//! The export of the OpenTelemetry traces and logs (`otel` feature): OTLP over HTTP, as the
-//! standard `OTEL_*` variables configure it (`OTEL_EXPORTER_OTLP_ENDPOINT`,
+//! The export of the OpenTelemetry traces, logs and metrics (`otel` feature): OTLP over HTTP, as
+//! the standard `OTEL_*` variables configure it (`OTEL_EXPORTER_OTLP_ENDPOINT`,
 //! `OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_EXPORTER_OTLP_PROTOCOL`, `OTEL_SERVICE_NAME`,
-//! `OTEL_TRACES_SAMPLER`...).
+//! `OTEL_TRACES_SAMPLER`, `OTEL_METRIC_EXPORT_INTERVAL`...).
 //!
-//! Each process exports its own: a worker process installs its exporters after the fork.
+//! Each process exports its own traces and logs: a worker process installs its exporters after the
+//! fork. The metrics are the server's, in its process only.
 
 use std::{fmt, str::FromStr, sync::OnceLock};
 
@@ -12,10 +13,11 @@ use opentelemetry::{
     trace::{Link, SpanKind, TraceContextExt, TraceId},
 };
 use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
-use opentelemetry_otlp::{ExporterBuildError, LogExporter, SpanExporter};
+use opentelemetry_otlp::{ExporterBuildError, LogExporter, MetricExporter, SpanExporter};
 use opentelemetry_sdk::{
     Resource,
     logs::{SdkLogger, SdkLoggerProvider},
+    metrics::SdkMeterProvider,
     propagation::TraceContextPropagator,
     trace::{Config, Sampler, SamplingResult, SdkTracerProvider, ShouldSample},
 };
@@ -216,6 +218,21 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for LogLayer {
             logs.on_event(event, ctx);
         }
     }
+}
+
+/// Makes the OTLP exporter the meter provider of this process (`opentelemetry::global`): it sends
+/// the metrics every `OTEL_METRIC_EXPORT_INTERVAL` (60 s by default), cumulative unless
+/// `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE` says `delta`. Call
+/// [`SdkMeterProvider::shutdown`] on the result before the process exits: it sends the last ones.
+pub fn install_metrics() -> Result<SdkMeterProvider, ExporterBuildError> {
+    let exporter = MetricExporter::builder().with_http().build()?;
+    let provider = SdkMeterProvider::builder()
+        .with_periodic_exporter(exporter)
+        .with_resource(resource())
+        .build();
+    global::set_meter_provider(provider.clone());
+
+    Ok(provider)
 }
 
 /// The process, and the service unless the variables name it.
