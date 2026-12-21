@@ -45,9 +45,26 @@ impl ResolveScript for Routes {
 
         let mut php = PhpScript::new(self.root.clone(), script.filename, script.name).with_path_info(script.path_info);
         if let Some(conn) = request.extensions.get::<ConnInfo>() {
-            php.remote_addr = conn.peer;
+            php.remote_addr = conn.client();
             php.local_addr = conn.local;
-            php.https = conn.tls;
+            php.https = conn.https();
+            if let Some(forwarded) = &conn.forwarded {
+                // The port the client came to, as the scheme or the host of the proxy gives it.
+                let port = forwarded.port.or(match forwarded.https {
+                    Some(true) => Some(443),
+                    Some(false) => Some(80),
+                    None => None,
+                });
+                if let Some(port) = port {
+                    php = php.with_server_var("SERVER_PORT", port.to_string());
+                }
+                if let Some(host) = &forwarded.host {
+                    let name = host.rsplit_once(':').filter(|(_, p)| p.parse::<u16>().is_ok());
+                    php = php
+                        .with_server_var("SERVER_NAME", name.map_or(host.as_str(), |(name, _)| name))
+                        .with_server_var("HTTP_HOST", host.clone());
+                }
+            }
         }
         Some(php)
     }

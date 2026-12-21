@@ -16,7 +16,7 @@ pub struct PhpScript {
     pub path_info: String,
     /// `DOCUMENT_ROOT`.
     pub document_root: PathBuf,
-    /// The address of the client (`REMOTE_ADDR`, `REMOTE_PORT`).
+    /// The address of the client (`REMOTE_ADDR`, and `REMOTE_PORT` unless it is 0: unknown).
     pub remote_addr: Option<SocketAddr>,
     /// The address the request came to (`SERVER_ADDR`, `SERVER_PORT`).
     pub local_addr: Option<SocketAddr>,

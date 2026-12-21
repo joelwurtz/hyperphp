@@ -138,25 +138,106 @@ while (hyperphp_handle_request($handler)) {
   existing files are served as static files. Everything else goes to `--fallback` (`index.php`,
   empty for a 404).
 - Static files are served by tower-http's `ServeDir`: `Last-Modified`, ranges, `HEAD`.
+- Behind a trusted proxy (`--trusted-proxy 10.0.0.0/8`, or `http.trusted_proxies`),
+  `REMOTE_ADDR` is the client the proxy gives in `Forwarded` or `X-Forwarded-For` (the first
+  address that is not a trusted proxy), without `REMOTE_PORT`, and `HTTPS`, `REQUEST_SCHEME` and
+  `SERVER_PORT` follow `X-Forwarded-Proto` or the `proto` of `Forwarded`. With
+  `x_forwarded_host: true`, `HTTP_HOST` and `SERVER_NAME` are the host of `X-Forwarded-Host`. The
+  headers of a client that is not a trusted proxy change nothing. The traces and the access log
+  have the same client.
 - HTTP/1.1 and HTTP/2 with prior knowledge (h2c).
 
 ## Options
 
 ```
-hyperphp [ROOT] [--listen ADDR]... [--mode auto|threads|process] [--workers N]
-         [--io-threads N] [--max-requests N] [--queue-size N] [--queue-timeout 30s]
-         [--body-buffer-size BYTES] [--fallback index.php] [--index index.php]
-         [--worker script.php] [-c php.ini | -n] [-d name=value]... [--metrics-listen ADDR]
+hyperphp [ROOT] [--config FILE | --no-config] [--listen ADDR]... [--mode auto|threads|process]
+         [--workers N] [--io-threads N] [--max-requests N] [--queue-size N] [--queue-timeout 30s]
+         [--body-buffer-size 1M] [--header-read-timeout 10s] [--trusted-proxy NETWORK]...
+         [--fallback index.php]
+         [--index index.php] [--worker script.php] [-c php.ini | -n] [-d name=value]...
+         [--metrics-listen ADDR]
          [--trace [--trace-function NAME]... [--no-default-trace-functions]
                   [--trace-sample RULE]... [--trace-redact-query NAME]...]
          [--export-logs] [--export-metrics] [--profile] [--shutdown-timeout 30s] [--debug]
 ```
 
-`--listen` and `--metrics-listen` take `host:port`, `:port` or `unix:/path`.
+`--listen` and `--metrics-listen` take `host:port`, `:port` or `unix:/path`. Durations take
+`ms`, `s` (the default), `m` or `h`, sizes `K`, `M` or `G`.
 
 PHP finds its php.ini as with the other SAPIs: `PHPRC`, then the configuration path PHP was built
 with, plus the `.ini` files of its scan directory (`PHP_INI_SCAN_DIR`). `-c` gives another
 php.ini, `-n` loads none, and `-d` entries win over the php.ini.
+
+## Configuration file
+
+The server reads `--config FILE`, or the first `hyperphp.yaml`, `hyperphp.yml`, `hyperphp.json`
+or `hyperphp.toml` of `./`, `~/.config/hyperphp/` (`$XDG_CONFIG_HOME/hyperphp/`) and
+`/etc/hyperphp/`; `--no-config` reads none. The options win over the file, and the `-d` entries
+over its `php.define`.
+
+- `${NAME}` is the environment variable `NAME`, `${NAME:-default}` gives a default when it is not
+  set or empty, `$$` is a `$`. A variable that is not set, without a default, is an error.
+- A key the server does not know is logged, as a typo.
+- The paths are relative to the directory of the file, except `php.worker`, relative to the
+  document root as `--worker`.
+
+```yaml
+root: public                     # ROOT
+listen: [":8080", "unix:/run/hyperphp.sock"]
+
+php:
+  mode: auto                     # --mode
+  ini: /usr/local/etc/php/php.ini # -c, or false for -n
+  define:                        # -d
+    memory_limit: 256M
+    opcache.enable: true
+  worker: index.php              # --worker
+  index: index.php
+  fallback: index.php
+
+workers:
+  count: 16                      # --workers
+  max_requests: 1000
+
+queue:
+  size: 1024
+  timeout: 30s
+
+http:
+  threads: 8                     # --io-threads
+  body_buffer_size: 1M
+  header_read_timeout: 10s
+  trusted_proxies:               # --trusted-proxy
+    ips: [10.0.0.0/8]            # the loopback and private networks when empty
+    forwarded: true              # the defaults
+    x_forwarded_for: true
+    x_forwarded_proto: true
+    x_forwarded_host: false
+
+metrics:
+  listen: 127.0.0.1:9100         # --metrics-listen
+
+telemetry:
+  trace:                         # or `trace: true`
+    functions: ["App\\Service\\Mailer::send"]
+    default_functions: true
+    sample: ["admin.example.com/*=1", "/health=0"]
+    redact_query: [token]
+  logs: true                     # --export-logs
+  metrics: true                  # --export-metrics
+  profile: true                  # --profile
+
+log:                             # stderr in text by default
+  - output: stderr               # stderr, stdout or file
+    format: json                 # text or json
+    level: info                  # trace, debug, info, warn, error; RUST_LOG wins
+  - output: file
+    path: /var/log/hyperphp.log
+    level: warn
+
+shutdown_timeout: 30s
+debug: false
+```
 
 ## Metrics
 

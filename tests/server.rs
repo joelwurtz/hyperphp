@@ -39,7 +39,11 @@ impl Server {
             .arg(root)
             .args(["--listen", &format!("127.0.0.1:{port}"), "--mode", mode])
             // Without the php.ini of the host, unless the test gives one.
-            .args(if args.contains(&"-c") { &[][..] } else { &["-n"][..] })
+            .args(if args.contains(&"-c") || args.contains(&"--config") {
+                &[][..]
+            } else {
+                &["-n"][..]
+            })
             .args(args)
             .stderr(Stdio::piped())
             .stdout(Stdio::piped())
@@ -186,6 +190,54 @@ fn server_variables() {
 }
 
 /// The status line of an HTTP/1.1 response to a GET of `path`.
+#[test]
+fn trusted_proxies_give_the_client() {
+    let config = temp_file("trusted.yaml");
+    std::fs::write(
+        &config,
+        "http:\n  trusted_proxies:\n    ips: [127.0.0.1]\n    x_forwarded_host: true\n",
+    )
+    .unwrap();
+
+    for mode in modes() {
+        let server = Server::start(mode, &["--workers", "1", "-n", "--config", config.to_str().unwrap()]);
+        let info: serde_json::Value = client()
+            .get(server.url("/info.php"))
+            .header("X-Forwarded-For", "203.0.113.7, 127.0.0.1")
+            .header("X-Forwarded-Proto", "https")
+            .header("X-Forwarded-Host", "example.com")
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+
+        assert_eq!(info["remote_addr"], "203.0.113.7", "{mode}");
+        assert_eq!(info["remote_port"], serde_json::Value::Null, "{mode}: unknown");
+        assert_eq!(info["https"], "on", "{mode}");
+        assert_eq!(info["scheme"], "https", "{mode}");
+        assert_eq!(info["server_port"], "443", "{mode}");
+        assert_eq!(info["server_name"], "example.com", "{mode}");
+        assert_eq!(info["http_host"], "example.com", "{mode}");
+
+        // Another proxy is not trusted.
+        let server = Server::start(mode, &["--workers", "1", "--trusted-proxy", "192.0.2.1"]);
+        let info: serde_json::Value = client()
+            .get(server.url("/info.php"))
+            .header("X-Forwarded-For", "203.0.113.7")
+            .header("X-Forwarded-Proto", "https")
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+
+        assert_eq!(info["remote_addr"], "127.0.0.1", "{mode}");
+        assert!(info["remote_port"].is_string(), "{mode}");
+        assert_eq!(info["https"], serde_json::Value::Null, "{mode}");
+    }
+
+    let _ = std::fs::remove_file(config);
+}
+
 fn status_line(server: &Server, path: &str) -> String {
     let mut stream = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
     write!(stream, "GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
@@ -610,6 +662,40 @@ fn php_ini() {
 
     assert_eq!(ini["loaded"], false, "`-n` loads no php.ini");
     assert_eq!(ini["precision"], "14");
+}
+
+#[test]
+fn configuration_file() {
+    let dir = std::env::temp_dir().join(format!("hyperphp-config-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    std::fs::copy(fixtures.join("php.ini"), dir.join("php.ini")).unwrap();
+    let config = dir.join("hyperphp.yaml");
+    std::fs::write(
+        &config,
+        "php:\n  ini: php.ini\n  define:\n    memory_limit: ${HYPERPHP_TEST_MEMORY:-64M}\n    precision: 9\nworkers:\n  count: 1\nunknown_key: true\n",
+    )
+    .unwrap();
+
+    for mode in modes() {
+        let server = Server::start_with_env(
+            &fixtures.join("root"),
+            mode,
+            &["--config", config.to_str().unwrap(), "-d", "precision=11"],
+            &[("HYPERPHP_TEST_MEMORY", "80M")],
+        );
+        let ini: serde_json::Value = server.json("/ini.php");
+
+        assert!(
+            ini["loaded"].as_str().unwrap().starts_with(dir.to_str().unwrap()),
+            "the php.ini is relative to the configuration: {ini}"
+        );
+        assert_eq!(ini["memory_limit"], "80M", "from the environment");
+        assert_eq!(ini["precision"], "11", "the options win over the file");
+        assert!(server.log().contains("unknown key `unknown_key`"), "{}", server.log());
+    }
+
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// The value of `name` (with its labels) in the metrics of `port`.
@@ -1521,11 +1607,13 @@ fn metrics_count_every_request_by_route_without_traces() {
 
         // The route of Symfony, without a trace.
         let route = |point: &serde_json::Value| attribute(point, "http.route");
+        // The last request: it counts once its response ended, after the client read it.
         let points = collector.wait_metric("http.server.request.duration", |point| {
-            route(point).as_deref() == Some("app_trace") && number(&point["count"]) == Some(2.0)
+            attribute(point, "http.response.status_code").as_deref() == Some("503")
         });
         let handled = points.iter().find(|point| route(point).as_deref() == Some("app_trace"));
         let handled = handled.unwrap_or_else(|| panic!("{mode}: {points:#?}"));
+        assert_eq!(number(&handled["count"]), Some(2.0), "{mode}");
         assert_eq!(attribute(handled, "http.request.method").as_deref(), Some("GET"));
         assert_eq!(attribute(handled, "url.scheme").as_deref(), Some("http"));
         assert_eq!(attribute(handled, "http.response.status_code").as_deref(), Some("200"));

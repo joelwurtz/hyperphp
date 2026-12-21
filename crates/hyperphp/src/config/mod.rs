@@ -1,0 +1,317 @@
+mod file;
+pub mod log;
+pub mod units;
+
+use std::{path::PathBuf, time::Duration};
+
+use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum, parser::ValueSource};
+use serde::Deserialize;
+
+use crate::listener::ListenAddr;
+use units::{ByteSize, parse_duration};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    /// `threads` with a thread safe (ZTS) PHP, `process` otherwise.
+    Auto,
+    /// One process, PHP runs on a pool of threads. Needs a ZTS PHP.
+    Threads,
+    /// A master process forks the workers, each runs one PHP request at a time, like php-fpm.
+    Process,
+}
+
+/// A PHP application server: serves HTTP and runs PHP in the same binary.
+///
+/// The options win over the configuration file: `--config`, or the first `hyperphp.yaml`,
+/// `.yml`, `.json` or `.toml` found in `./`, `~/.config/hyperphp/` then `/etc/hyperphp/`.
+#[derive(Debug, Clone, Parser)]
+#[command(name = "hyperphp", version)]
+pub struct Config {
+    /// The configuration file.
+    #[arg(long, value_name = "FILE", conflicts_with = "no_config")]
+    pub config: Option<PathBuf>,
+
+    /// Read no configuration file.
+    #[arg(long)]
+    pub no_config: bool,
+
+    /// Document root.
+    #[arg(default_value = ".")]
+    pub root: PathBuf,
+
+    /// Address to listen on: `host:port` or `unix:/path/to/socket`. Repeatable.
+    #[arg(short, long = "listen", default_value = "127.0.0.1:8080")]
+    pub listen: Vec<ListenAddr>,
+
+    #[arg(long, value_enum, default_value_t = Mode::Auto)]
+    pub mode: Mode,
+
+    /// PHP workers: threads in `threads` mode, processes otherwise. Defaults to twice the
+    /// number of CPUs.
+    #[arg(short, long)]
+    pub workers: Option<usize>,
+
+    /// Threads serving the HTTP connections. Defaults to the number of CPUs.
+    #[arg(long)]
+    pub io_threads: Option<usize>,
+
+    /// Requests a PHP worker serves before it is replaced, `process` mode only (0:
+    /// never).
+    #[arg(long, default_value_t = 0)]
+    pub max_requests: u64,
+
+    /// Requests waiting for a PHP worker. Above, requests wait for a slot in the queue.
+    #[arg(long, default_value_t = 1024)]
+    pub queue_size: usize,
+
+    /// Time a request waits for a slot in the queue before a 503.
+    #[arg(long, value_parser = parse_duration, default_value = "30s")]
+    pub queue_timeout: Duration,
+
+    /// Request bodies up to this size are read before PHP starts, so that a slow client does not
+    /// hold a PHP worker. Larger bodies are streamed to PHP.
+    #[arg(long, default_value = "1M")]
+    pub body_buffer_size: ByteSize,
+
+    /// Script that serves the paths that match no file (front controller). Empty to answer 404.
+    #[arg(long, default_value = "index.php")]
+    pub fallback: String,
+
+    /// Worker script: started once per PHP worker, it serves the requests in a loop with
+    /// `hyperphp_handle_request()`. Every request that is not a static file goes to it.
+    #[arg(long)]
+    pub worker: Option<PathBuf>,
+
+    /// Index file of a directory.
+    #[arg(long, default_value = "index.php")]
+    pub index: String,
+
+    /// Path to a php.ini file, or to the directory of one. By default PHP looks for it as the
+    /// other SAPIs do (`PHPRC`, then the configuration path PHP was built with), and loads the
+    /// `.ini` files of its scan directory (`PHP_INI_SCAN_DIR`).
+    #[arg(short = 'c', long = "php-ini", conflicts_with = "no_php_ini")]
+    pub php_ini: Option<PathBuf>,
+
+    /// Load no php.ini file.
+    #[arg(short = 'n', long)]
+    pub no_php_ini: bool,
+
+    /// INI entry `name=value`. Repeatable.
+    #[arg(short = 'd', long = "define", value_name = "NAME=VALUE")]
+    pub defines: Vec<String>,
+
+    /// Address serving the Prometheus metrics on `/metrics`: `host:port` or `unix:/path`.
+    #[arg(long, value_name = "ADDRESS")]
+    pub metrics_listen: Option<ListenAddr>,
+
+    /// Record OpenTelemetry traces of the PHP requests, exported with OTLP over HTTP as the
+    /// `OTEL_*` variables configure it (`OTEL_EXPORTER_OTLP_ENDPOINT`...).
+    #[arg(long)]
+    pub trace: bool,
+
+    /// A PHP function with a span of its own in the traces, in addition to the default ones:
+    /// `function`, `Class::method` or `Class::*`. Repeatable.
+    #[arg(long, value_name = "FUNCTION")]
+    pub trace_function: Vec<String>,
+
+    /// Only the functions of `--trace-function` get a span, not the default ones.
+    #[arg(long)]
+    pub no_default_trace_functions: bool,
+
+    /// The ratio of the requests to a host and a path whose trace is recorded, instead of
+    /// `OTEL_TRACES_SAMPLER`: `[HOST]/PATH=RATIO`, `HOST` a name or `*.domain`, `PATH` a path or a
+    /// prefix ending with `*`, `RATIO` from 0 to 1. The first that matches applies. A request with
+    /// the trace of its client (`traceparent`) follows it. Repeatable.
+    #[arg(long, value_name = "RULE")]
+    pub trace_sample: Vec<hyperphp_tower::otel::SampleRule>,
+
+    /// A query parameter whose value the traces do not have (`REDACTED` in `url.query`), as a
+    /// token: in addition to the ones of the OpenTelemetry conventions (`sig`, `Signature`...).
+    /// Repeatable.
+    #[arg(long, value_name = "NAME")]
+    pub trace_redact_query: Vec<String>,
+
+    /// Sample the stacks of the PHP requests, 101 times a second, and send them to the continuous
+    /// profiling of the Sentry project of `SENTRY_DSN` (with `SENTRY_RELEASE` and
+    /// `SENTRY_ENVIRONMENT`). With `--trace`, the spans of PHP link to their samples.
+    #[arg(long)]
+    pub profile: bool,
+
+    /// Send the logs with OTLP, as `--trace` does with the traces: what PHP writes to
+    /// `php://stderr` (Monolog) and the errors it logs, linked to the trace of their request, and the
+    /// logs of the server.
+    #[arg(long)]
+    pub export_logs: bool,
+
+    /// Send the metrics of the requests with OTLP, every `OTEL_METRIC_EXPORT_INTERVAL` (60 s):
+    /// their duration by route and status, as the conventions of OpenTelemetry name them, the
+    /// requests in flight, the wait for a worker and the workers busy. Every request counts,
+    /// whether its trace is sampled or not.
+    #[arg(long)]
+    pub export_metrics: bool,
+
+    /// Time given to in flight requests on a graceful stop.
+    #[arg(long, value_parser = parse_duration, default_value = "30s")]
+    pub shutdown_timeout: Duration,
+
+    /// A proxy whose `Forwarded` and `X-Forwarded-For`/`-Proto` headers give the client: an
+    /// address or a network, as `10.0.0.0/8`, or `private` for the loopback and private networks.
+    /// Repeatable.
+    #[arg(long, value_name = "NETWORK")]
+    pub trusted_proxy: Vec<String>,
+
+    /// The trusted proxies, from `--trusted-proxy` or the configuration file.
+    #[arg(skip)]
+    pub trusted_proxies: Option<crate::proxy::TrustedProxiesConfig>,
+
+    /// Time a connection has to send the headers of a request.
+    #[arg(long, value_parser = parse_duration, default_value = "10s")]
+    pub header_read_timeout: Duration,
+
+    /// Log the debug messages.
+    #[arg(long)]
+    pub debug: bool,
+
+    /// Where the server logs: the `log` section of the configuration file, stderr otherwise.
+    #[arg(skip)]
+    pub log: Vec<log::LogOutput>,
+
+    /// The configuration file read, and the keys of it the server does not know.
+    #[arg(skip)]
+    pub file: Option<(PathBuf, Vec<String>)>,
+}
+
+impl Config {
+    pub fn workers(&self) -> usize {
+        self.workers.unwrap_or_else(|| cpus() * 2).max(1)
+    }
+
+    pub fn io_threads(&self) -> usize {
+        self.io_threads.unwrap_or_else(cpus).max(1)
+    }
+}
+
+pub fn cpus() -> usize {
+    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
+}
+
+impl Config {
+    /// The options, over the configuration file.
+    pub fn load() -> Result<Self, String> {
+        let matches = Self::command().get_matches();
+        let mut config = Self::from_arg_matches(&matches).map_err(|err| err.to_string())?;
+        let path = match config.no_config {
+            true => None,
+            false => file::find(config.config.as_deref())?,
+        };
+        let Some(path) = path else {
+            config.options();
+            return Ok(config);
+        };
+        let (file, ignored) = file::read(&path)?;
+        let given = |id: &str| matches.value_source(id) == Some(ValueSource::CommandLine);
+        config.merge(file, path.parent().unwrap_or(std::path::Path::new(".")), given)?;
+        config.file = Some((path, ignored));
+        config.options();
+        Ok(config)
+    }
+
+    /// What the options set over the sections of the file.
+    fn options(&mut self) {
+        if !self.trusted_proxy.is_empty() {
+            let ips = self
+                .trusted_proxy
+                .iter()
+                .filter(|ip| *ip != "private")
+                .cloned()
+                .collect();
+            self.trusted_proxies.get_or_insert_default().ips = ips;
+        }
+    }
+
+    /// Takes what `file` sets, unless an option `given` sets it. Its paths are relative to `base`.
+    fn merge(
+        &mut self,
+        file: file::FileConfig,
+        base: &std::path::Path,
+        given: impl Fn(&str) -> bool,
+    ) -> Result<(), String> {
+        macro_rules! take {
+            ($id:ident, $value:expr) => {
+                if !given(stringify!($id))
+                    && let Some(value) = $value
+                {
+                    self.$id = value.into();
+                }
+            };
+        }
+        let path = |p: PathBuf| if p.is_relative() { base.join(p) } else { p };
+
+        take!(root, file.root.map(path));
+        take!(listen, file.listen);
+        take!(mode, file.php.mode);
+        take!(worker, file.php.worker.map(Some));
+        take!(index, file.php.index);
+        take!(fallback, file.php.fallback);
+        if !given("php_ini") && !given("no_php_ini") {
+            match file.php.ini {
+                Some(file::PhpIni::None(false)) => self.no_php_ini = true,
+                Some(file::PhpIni::None(true)) => return Err("`php.ini` is a path or `false`".into()),
+                Some(file::PhpIni::Path(ini)) => self.php_ini = Some(path(ini)),
+                None => {}
+            }
+        }
+        // The options win: they come after.
+        let mut defines = file
+            .php
+            .define
+            .iter()
+            .map(|(name, value)| format!("{name}={}", value.to_ini()))
+            .collect::<Vec<_>>();
+        defines.append(&mut self.defines);
+        self.defines = defines;
+
+        take!(workers, file.workers.count.map(Some));
+        take!(max_requests, file.workers.max_requests);
+        take!(queue_size, file.queue.size);
+        take!(queue_timeout, file.queue.timeout);
+        take!(io_threads, file.http.threads.map(Some));
+        take!(body_buffer_size, file.http.body_buffer_size);
+        take!(header_read_timeout, file.http.header_read_timeout);
+        self.trusted_proxies = file.http.trusted_proxies;
+        take!(metrics_listen, file.metrics.map(|m| Some(m.listen)));
+        take!(shutdown_timeout, file.shutdown_timeout);
+        self.debug |= file.debug.unwrap_or(false);
+
+        match file.telemetry.trace {
+            Some(file::Trace::Enabled(enabled)) => self.trace |= enabled,
+            Some(file::Trace::Options(options)) => {
+                self.trace = true;
+                if options.default_functions == Some(false) {
+                    self.no_default_trace_functions = true;
+                }
+                let mut functions = options.functions;
+                functions.append(&mut self.trace_function);
+                self.trace_function = functions;
+                take!(trace_sample, (!options.sample.is_empty()).then_some(options.sample));
+                self.trace_redact_query.extend(options.redact_query);
+            }
+            None => {}
+        }
+        self.export_logs |= file.telemetry.logs.unwrap_or(false);
+        self.export_metrics |= file.telemetry.metrics.unwrap_or(false);
+        self.profile |= file.telemetry.profile.unwrap_or(false);
+
+        self.log = file
+            .log
+            .into_iter()
+            .map(|mut output| {
+                output.path = output.path.map(path);
+                output
+            })
+            .collect();
+
+        Ok(())
+    }
+}

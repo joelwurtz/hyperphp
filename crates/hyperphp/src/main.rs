@@ -2,18 +2,19 @@ mod config;
 mod files;
 mod listener;
 mod metrics;
+mod pipeline;
+mod proxy;
 mod resolve;
 mod server;
 mod signals;
 
 use std::{process::ExitCode, time::Duration};
 
-use clap::Parser;
 use hyperphp_tower::{Mode as PoolMode, PhpLayer, Pool, otel::TraceConfig};
 use nix::sys::signal::Signal;
 use tokio_util::sync::CancellationToken;
 use tower::Layer;
-use tracing_subscriber::{EnvFilter, Layer as _, layer::SubscriberExt, util::SubscriberInitExt};
+use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use crate::{
     config::{Config, Mode},
@@ -26,21 +27,32 @@ use crate::{
 fn main() -> ExitCode {
     raise_open_files_limit();
 
-    let config = Config::parse();
+    let config = match Config::load() {
+        Ok(config) => config,
+        Err(err) => {
+            eprintln!("hyperphp: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
 
-    let filter = EnvFilter::try_from_default_env()
-        // The exporters log their start in each worker process.
-        .unwrap_or_else(|_| {
-            EnvFilter::new(if config.debug {
-                "debug"
-            } else {
-                "info,opentelemetry=warn"
-            })
-        })
-        // Written to stderr as PHP wrote them, not again here.
-        .add_directive("php::stderr=off".parse().expect("a valid directive"));
+    let outputs = if config.log.is_empty() {
+        vec![config::log::LogOutput::default()]
+    } else {
+        config.log.clone()
+    };
+    let layers = match outputs
+        .iter()
+        .map(|output| output.layer(config.debug))
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(layers) => layers,
+        Err(err) => {
+            eprintln!("hyperphp: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
     tracing_subscriber::registry()
-        .with(tracing_subscriber::fmt::layer().with_filter(filter))
+        .with(layers)
         // In the worker processes too: each one starts its exporter after the fork.
         .with(config.export_logs.then(hyperphp_tower::otel::log_layer))
         .init();
@@ -48,6 +60,16 @@ fn main() -> ExitCode {
     // The zygote of the worker processes is this binary started again: it stops here.
     #[cfg(feature = "process")]
     hyperphp_tower::run_zygote_if_needed();
+
+    if let Some((path, ignored)) = &config.file {
+        tracing::info!("configuration read from {}", path.display());
+        for key in ignored {
+            tracing::warn!(
+                "unknown key `{key}` in the configuration {}, is it a typo?",
+                path.display()
+            );
+        }
+    }
 
     let mode = match config.mode {
         Mode::Auto if cfg!(feature = "threads") => PoolMode::Threads,
@@ -175,7 +197,7 @@ fn main() -> ExitCode {
         worker,
     );
     let mut php = PhpLayer::new(pool.clone(), routes)
-        .body_buffer_size(config.body_buffer_size)
+        .body_buffer_size(usize::try_from(config.body_buffer_size.0).unwrap_or(usize::MAX))
         .queue_timeout(config.queue_timeout);
     for name in &config.trace_redact_query {
         php = php.redact_query_parameter(name);
@@ -192,6 +214,15 @@ fn main() -> ExitCode {
     }
     let app = php.layer(StaticFiles::new(&root));
 
+    let http = match http_options(&config) {
+        Ok(http) => http,
+        Err(err) => {
+            tracing::error!("{err}");
+            pool.shutdown(Duration::ZERO);
+            return ExitCode::FAILURE;
+        }
+    };
+
     let shutdown = CancellationToken::new();
     let server = Server::start(
         &listeners,
@@ -203,7 +234,8 @@ fn main() -> ExitCode {
                     pool.attach_current_thread();
                 })
             },
-            header_read_timeout: Duration::from_secs(10),
+            header_read_timeout: config.header_read_timeout,
+            http,
             shutdown_timeout: config.shutdown_timeout,
         },
         app,
@@ -301,6 +333,16 @@ fn start_pool(config: &Config, root: &std::path::Path, mode: PoolMode) -> Result
         pool = pool.trace(trace);
     }
     pool.start(mode)
+}
+
+fn http_options(config: &Config) -> Result<pipeline::HttpOptions, String> {
+    Ok(pipeline::HttpOptions {
+        trusted_proxies: config
+            .trusted_proxies
+            .as_ref()
+            .map(proxy::TrustedProxies::new)
+            .transpose()?,
+    })
 }
 
 fn mode_name(mode: PoolMode) -> &'static str {

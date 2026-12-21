@@ -1,4 +1,4 @@
-use std::{cell::Cell, future::Future, rc::Rc, time::Duration};
+use std::{cell::Cell, future::Future, rc::Rc, sync::Arc, time::Duration};
 
 use hyper::{body::Incoming, service::service_fn};
 use hyper_util::{
@@ -10,9 +10,8 @@ use tokio::{
     sync::Notify,
 };
 use tokio_util::sync::CancellationToken;
-use tower::ServiceExt;
 
-use super::{App, ConnInfo};
+use super::{App, ConnInfo, ServerOptions};
 
 /// Runs the tasks of a connection (h2 streams) on the thread of the connection.
 #[derive(Clone, Copy)]
@@ -53,6 +52,7 @@ pub async fn serve<IO>(
     io: IO,
     info: ConnInfo,
     app: App,
+    options: Arc<ServerOptions>,
     builder: Rc<Builder>,
     shutdown: CancellationToken,
     shutdown_timeout: Duration,
@@ -66,13 +66,15 @@ pub async fn serve<IO>(
         let seen_request = seen_request.clone();
         let first_request = first_request.clone();
 
-        service_fn(move |mut request: http::Request<Incoming>| {
+        let info = Rc::new(info);
+
+        service_fn(move |request: http::Request<Incoming>| {
             if !seen_request.replace(true) {
                 first_request.notify_one();
             }
 
-            request.extensions_mut().insert(info.clone());
-            app.clone().oneshot(request)
+            let (app, info, options) = (app.clone(), info.clone(), options.clone());
+            async move { crate::pipeline::call(app, request, &info, &options.http).await }
         })
     };
 

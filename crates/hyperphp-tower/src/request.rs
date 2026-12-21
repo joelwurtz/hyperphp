@@ -154,7 +154,10 @@ fn server_vars(parts: &Parts, script: &PhpScript) -> ServerVars {
     match script.remote_addr {
         Some(peer) => {
             vars.push(b"REMOTE_ADDR", peer.ip().to_string().as_bytes());
-            vars.push(b"REMOTE_PORT", peer.port().to_string().as_bytes());
+            // 0: unknown, as the address a proxy gives.
+            if peer.port() != 0 {
+                vars.push(b"REMOTE_PORT", peer.port().to_string().as_bytes());
+            }
         }
         None => vars.push(b"REMOTE_ADDR", b""),
     }

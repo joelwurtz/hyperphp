@@ -33,6 +33,23 @@ pub struct ConnInfo {
     pub local: Option<SocketAddr>,
     pub peer: Option<SocketAddr>,
     pub tls: bool,
+    /// The client behind a trusted proxy, per request.
+    pub forwarded: Option<crate::proxy::Forwarded>,
+}
+
+impl ConnInfo {
+    /// The address of the client: behind a trusted proxy, the one it gives, without a port.
+    pub fn client(&self) -> Option<SocketAddr> {
+        match &self.forwarded {
+            Some(forwarded) => Some(SocketAddr::new(forwarded.ip, 0)),
+            None => self.peer,
+        }
+    }
+
+    /// The client came with TLS, to the server or to its trusted proxy.
+    pub fn https(&self) -> bool {
+        self.forwarded.as_ref().and_then(|f| f.https).unwrap_or(self.tls)
+    }
 }
 
 pub struct ServerOptions {
@@ -41,6 +58,7 @@ pub struct ServerOptions {
     pub on_thread_start: Arc<dyn Fn() + Send + Sync>,
     pub header_read_timeout: Duration,
     pub shutdown_timeout: Duration,
+    pub http: crate::pipeline::HttpOptions,
 }
 
 enum Stream {
@@ -87,7 +105,7 @@ impl Server {
 
                 local.block_on(&runtime, async {
                     (options.on_thread_start)();
-                    serve(receiver, app, &options, shutdown).await;
+                    serve(receiver, app, options, shutdown).await;
                 });
             })?);
         }
@@ -193,7 +211,7 @@ fn accept(
 async fn serve(
     mut accepted: mpsc::UnboundedReceiver<Accepted>,
     app: App,
-    options: &ServerOptions,
+    options: Arc<ServerOptions>,
     shutdown: CancellationToken,
 ) {
     let tracker = TaskTracker::new();
@@ -217,6 +235,7 @@ async fn serve(
                         local: local.addr,
                         peer: Some(peer),
                         tls: false,
+                        forwarded: None,
                     },
                 )
             }
@@ -234,6 +253,7 @@ async fn serve(
                         local: None,
                         peer: None,
                         tls: false,
+                        forwarded: None,
                     },
                 )
             }
@@ -243,9 +263,9 @@ async fn serve(
             io,
             info,
             app.clone(),
+            options.clone(),
             builder.clone(),
             shutdown.clone(),
-            options.shutdown_timeout,
         );
         tracker.spawn_local(connection);
     }
@@ -263,12 +283,13 @@ async fn conn_task(
     io: Io,
     info: ConnInfo,
     app: App,
+    options: Arc<ServerOptions>,
     builder: Rc<conn::Builder>,
     shutdown: CancellationToken,
-    shutdown_timeout: Duration,
 ) {
+    let shutdown_timeout = options.shutdown_timeout;
     match io {
-        Io::Tcp(io) => conn::serve(io, info, app, builder, shutdown, shutdown_timeout).await,
-        Io::Unix(io) => conn::serve(io, info, app, builder, shutdown, shutdown_timeout).await,
+        Io::Tcp(io) => conn::serve(io, info, app, options, builder, shutdown, shutdown_timeout).await,
+        Io::Unix(io) => conn::serve(io, info, app, options, builder, shutdown, shutdown_timeout).await,
     }
 }
