@@ -32,6 +32,18 @@ impl Server {
     }
 
     fn start_with_env(root: &std::path::Path, mode: &str, args: &[&str], env: &[(&str, &str)]) -> Self {
+        // A free port may be taken by another test before the server binds it: start again on
+        // another one.
+        for _ in 0..5 {
+            if let Some(server) = Self::try_start(root, mode, args, env) {
+                return server;
+            }
+        }
+        panic!("server did not start: its ports were taken");
+    }
+
+    /// `None` when the server could not bind a port another test took meanwhile.
+    fn try_start(root: &std::path::Path, mode: &str, args: &[&str], env: &[(&str, &str)]) -> Option<Self> {
         let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
 
         let mut child = Command::new(env!("CARGO_BIN_EXE_hyperphp"))
@@ -70,9 +82,23 @@ impl Server {
             });
         }
 
-        ready_rx
-            .recv_timeout(Duration::from_secs(10))
-            .unwrap_or_else(|_| panic!("server did not start:\n{}", log.lock().unwrap()));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match ready_rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(()) => break,
+                Err(_) if Instant::now() > deadline => panic!("server did not start:\n{}", log.lock().unwrap()),
+                Err(_) => {}
+            }
+            if let Ok(Some(_)) = child.try_wait() {
+                // The rest of its output.
+                std::thread::sleep(Duration::from_millis(50));
+                let log = log.lock().unwrap();
+                if log.contains("Address already in use") {
+                    return None;
+                }
+                panic!("server did not start:\n{log}");
+            }
+        }
 
         // The listening socket is bound before the log line, the workers may still be starting.
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -80,7 +106,7 @@ impl Server {
             std::thread::sleep(Duration::from_millis(10));
         }
 
-        Self { child, port, log }
+        Some(Self { child, port, log })
     }
 
     fn url(&self, path: &str) -> String {
@@ -1871,6 +1897,11 @@ fn worker_errors_of_the_request_do_not_reach_the_error_handler_of_the_script() {
             text.contains("Input variables exceeded 1000") && text.ends_with("1000"),
             "{mode}: {text}"
         );
+        // The output of the worker reaches the log of the test a little later.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !server.log().contains("worker booted at /") && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert!(
             server.log().contains("worker booted at /"),
             "{mode}: REQUEST_URI while it boots"
