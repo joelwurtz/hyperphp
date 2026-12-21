@@ -33,6 +33,7 @@ pub struct FileConfig {
     pub telemetry: Telemetry,
     pub log: Vec<LogOutput>,
     pub watch: Option<Watch>,
+    pub tls: Option<crate::tls::TlsConfig>,
     #[serde(deserialize_with = "units::duration")]
     pub shutdown_timeout: Option<Duration>,
     pub debug: Option<bool>,

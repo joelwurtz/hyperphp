@@ -629,6 +629,266 @@ fn sendfile() {
     }
 }
 
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+#[test]
+fn https() {
+    let dir = std::env::temp_dir().join(format!("hyperphp-tls-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let key = rcgen::KeyPair::generate().unwrap();
+    let certificate = rcgen::CertificateParams::new(vec!["hyperphp.test".to_owned()])
+        .unwrap()
+        .self_signed(&key)
+        .unwrap();
+    std::fs::write(dir.join("cert.pem"), certificate.pem()).unwrap();
+    std::fs::write(dir.join("key.pem"), key.serialize_pem()).unwrap();
+    let trusted = reqwest::Certificate::from_pem(certificate.pem().as_bytes()).unwrap();
+
+    for mode in modes() {
+        let port = free_port();
+        let listen = format!("tls://127.0.0.1:{port}");
+        let server = Server::start(
+            mode,
+            &[
+                "--workers",
+                "1",
+                "--listen",
+                &listen,
+                "--tls-cert",
+                dir.join("cert.pem").to_str().unwrap(),
+                "--tls-key",
+                dir.join("key.pem").to_str().unwrap(),
+            ],
+        );
+        let address = format!("127.0.0.1:{port}").parse().unwrap();
+        let client = |http2: bool| {
+            let builder = Client::builder()
+                .tls_certs_only([trusted.clone()])
+                .resolve("hyperphp.test", address);
+            match http2 {
+                true => builder.http2_prior_knowledge(),
+                false => builder.http1_only(),
+            }
+            .build()
+            .unwrap()
+        };
+        let url = format!("https://hyperphp.test:{port}/info.php");
+
+        for http2 in [false, true] {
+            let response = client(http2).get(&url).send().unwrap();
+            let version = response.version();
+            let info: serde_json::Value = response.json().unwrap();
+            assert_eq!(info["https"], "on", "{mode}");
+            assert_eq!(info["scheme"], "https", "{mode}");
+            assert_eq!(info["server_port"], port.to_string(), "{mode}");
+            let protocol = if http2 { "HTTP/2.0" } else { "HTTP/1.1" };
+            assert_eq!(info["protocol"], protocol, "{mode}");
+            assert_eq!(version == reqwest::Version::HTTP_2, http2, "{mode}");
+        }
+        // The plain listener still answers.
+        assert_eq!(server.json("/info.php")["https"], serde_json::Value::Null, "{mode}");
+    }
+
+    // Without a certificate, one for localhost.
+    let port = free_port();
+    let listen = format!("tls://127.0.0.1:{port}");
+    let server = Server::start("process", &["--workers", "1", "--listen", &listen]);
+    let insecure = Client::builder().tls_danger_accept_invalid_certs(true).build().unwrap();
+    let response = insecure
+        .get(format!("https://localhost:{port}/static.txt"))
+        .send()
+        .unwrap();
+    assert_eq!(response.text().unwrap(), "hello static\n");
+    assert!(
+        server.log().contains("signed by the server for localhost"),
+        "{}",
+        server.log()
+    );
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Runs `image` with the network of the host, until dropped. `None` without Docker or the image.
+struct Container(String);
+
+impl Container {
+    fn run(name: &str, args: &[&str]) -> Option<Self> {
+        let name = format!("{name}-{}", std::process::id());
+        let status = Command::new("docker")
+            .args(["run", "-d", "--rm", "--name", &name, "--network", "host"])
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .ok()?;
+        status.success().then_some(Self(name))
+    }
+}
+
+impl Drop for Container {
+    fn drop(&mut self) {
+        let _ = Command::new("docker")
+            .args(["rm", "-f", &self.0])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+/// Gets a certificate from Pebble, the test authority of Let's Encrypt, with TLS-ALPN-01. Skipped
+/// without Docker or the images (`ghcr.io/letsencrypt/pebble`, `pebble-challtestsrv`).
+#[test]
+fn acme_certificate() {
+    let images = [
+        "ghcr.io/letsencrypt/pebble:2.10.3",
+        "ghcr.io/letsencrypt/pebble-challtestsrv:2.10.3",
+    ];
+    let present = images.iter().all(|image| {
+        Command::new("docker")
+            .args(["image", "inspect", image])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    });
+    if !present {
+        eprintln!("skipped: no Docker, or no {}", images.join(" nor "));
+        return;
+    }
+
+    let dir = std::env::temp_dir().join(format!("hyperphp-acme-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (tls, acme, management, dns) = (free_port(), free_port(), free_port(), free_port());
+    std::fs::write(
+        dir.join("pebble.json"),
+        format!(
+            r#"{{"pebble": {{"listenAddress": "127.0.0.1:{acme}", "managementListenAddress": "127.0.0.1:{management}", "certificate": "test/certs/localhost/cert.pem", "privateKey": "test/certs/localhost/key.pem", "httpPort": 5002, "tlsPort": {tls}, "ocspResponderURL": "", "externalAccountBindingRequired": false}}}}"#
+        ),
+    )
+    .unwrap();
+
+    // Every name is 127.0.0.1, for the authority.
+    let dns_address = format!("127.0.0.1:{dns}");
+    let _dns = Container::run(
+        "hyperphp-challtestsrv",
+        &[
+            images[1],
+            "-defaultIPv4",
+            "127.0.0.1",
+            "-defaultIPv6",
+            "",
+            "-dnsserver",
+            &dns_address,
+            "-http01",
+            "",
+            "-https01",
+            "",
+            "-tlsalpn01",
+            "",
+            "-doh",
+            "",
+            "-management",
+            "",
+        ],
+    )
+    .expect("challtestsrv");
+    let volume = format!("{}:/pebble.json", dir.join("pebble.json").display());
+    let pebble = Container::run(
+        "hyperphp-pebble",
+        &[
+            "-e",
+            "PEBBLE_VA_NOSLEEP=1",
+            "-v",
+            &volume,
+            images[0],
+            "-config",
+            "/pebble.json",
+            "-dnsserver",
+            &dns_address,
+        ],
+    )
+    .expect("pebble");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while TcpStream::connect(("127.0.0.1", acme)).is_err() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let copied = Command::new("docker")
+        .args(["cp", &format!("{}:/test/certs/pebble.minica.pem", pebble.0)])
+        .arg(dir.join("ca.pem"))
+        .status()
+        .unwrap();
+    assert!(copied.success());
+
+    std::fs::write(
+        dir.join("hyperphp.yaml"),
+        format!(
+            "tls:\n  certificate:\n    acme:\n      domains: [hyperphp.test]\n      contacts: [mailto:test@example.com]\n      directory_url: https://localhost:{acme}/dir\n      ca: ca.pem\n      storage: storage\n"
+        ),
+    )
+    .unwrap();
+    let config = dir.join("hyperphp.yaml");
+    // The options win over the `listen` of the file: the test listens with them.
+    let listen = format!("tls://127.0.0.1:{tls}");
+    let args = [
+        "--workers",
+        "1",
+        "--config",
+        config.to_str().unwrap(),
+        "-n",
+        "--listen",
+        &listen,
+    ];
+    let server = Server::start("process", &args);
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !server.log().contains("got the certificate") && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        server.log().contains("got the certificate of hyperphp.test"),
+        "{}",
+        server.log()
+    );
+
+    // The certificate the authority signed, from its root.
+    let root = Client::builder()
+        .tls_danger_accept_invalid_certs(true)
+        .build()
+        .unwrap()
+        .get(format!("https://127.0.0.1:{management}/roots/0"))
+        .send()
+        .unwrap()
+        .text()
+        .unwrap();
+    let client = Client::builder()
+        .tls_certs_only([reqwest::Certificate::from_pem(root.as_bytes()).unwrap()])
+        .resolve("hyperphp.test", format!("127.0.0.1:{tls}").parse().unwrap())
+        .build()
+        .unwrap();
+    let response = client
+        .get(format!("https://hyperphp.test:{tls}/static.txt"))
+        .send()
+        .unwrap();
+    assert_eq!(response.text().unwrap(), "hello static\n");
+    drop(server);
+
+    // Started again, it serves the certificate of its storage.
+    let server = Server::start("process", &args);
+    assert!(server.log().contains("from "), "{}", server.log());
+    assert!(!server.log().contains("getting the certificate"), "{}", server.log());
+    let response = client
+        .get(format!("https://hyperphp.test:{tls}/static.txt"))
+        .send()
+        .unwrap();
+    assert_eq!(response.text().unwrap(), "hello static\n");
+
+    drop(server);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn each_request_starts_from_a_clean_engine() {
     for mode in modes() {

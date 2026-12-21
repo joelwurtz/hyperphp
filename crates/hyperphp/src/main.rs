@@ -10,6 +10,7 @@ mod resolve;
 mod sendfile;
 mod server;
 mod signals;
+mod tls;
 mod watch;
 
 use std::{process::ExitCode, time::Duration};
@@ -112,6 +113,22 @@ fn main() -> ExitCode {
             }
         }
     }
+
+    // Before the pool and the threads: a certificate that cannot be read stops the start.
+    let tls = match config
+        .listen
+        .iter()
+        .any(|addr| matches!(addr, listener::ListenAddr::Tls(_)))
+    {
+        true => match tls::Tls::new(&config.tls_config) {
+            Ok(tls) => Some(tls),
+            Err(err) => {
+                tracing::error!("{err}");
+                return ExitCode::FAILURE;
+            }
+        },
+        false => None,
+    };
 
     let metrics_listener = match config.metrics_listen.as_ref().map(Listener::bind).transpose() {
         Ok(listener) => listener,
@@ -245,6 +262,7 @@ fn main() -> ExitCode {
             },
             header_read_timeout: config.header_read_timeout,
             http,
+            tls: tls.as_ref().map(|tls| tls.config.clone()),
             shutdown_timeout: config.shutdown_timeout,
         },
         app,
@@ -258,6 +276,12 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    if let (Some(tls), Some(acme)) = (&tls, &config.tls_config.certificate.acme)
+        && let Err(err) = tls::acme::start(acme.clone(), tls.certificates.clone())
+    {
+        tracing::error!("{err}");
+    }
 
     if let Some(watch) = &config.watch_config {
         let reloaded = pool.clone();

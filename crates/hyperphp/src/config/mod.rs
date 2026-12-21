@@ -221,6 +221,19 @@ pub struct Config {
     #[arg(skip)]
     pub watch_config: Option<crate::watch::WatchConfig>,
 
+    /// The certificate of the `tls://` listeners, in PEM: the certificate then its chain. Without
+    /// one, nor ACME in the configuration file, the server signs one for localhost.
+    #[arg(long, value_name = "FILE", requires = "tls_key")]
+    pub tls_cert: Option<PathBuf>,
+
+    /// The private key of `--tls-cert`, in PEM.
+    #[arg(long, value_name = "FILE", requires = "tls_cert")]
+    pub tls_key: Option<PathBuf>,
+
+    /// The `tls` section of the configuration file, with `--tls-cert`.
+    #[arg(skip)]
+    pub tls_config: crate::tls::TlsConfig,
+
     /// Log the debug messages.
     #[arg(long)]
     pub debug: bool,
@@ -271,6 +284,12 @@ impl Config {
 
     /// What the options set over the sections of the file.
     fn options(&mut self) {
+        if let (Some(cert), Some(key)) = (&self.tls_cert, &self.tls_key) {
+            self.tls_config.certificate.file = Some(units::OneOrMany::One(crate::tls::FileCertificate {
+                key: key.clone(),
+                certificates: units::OneOrMany::One(cert.clone()),
+            }));
+        }
         if !self.watch.is_empty() {
             self.watch_config.get_or_insert_default().paths = self.watch.clone();
         }
@@ -360,6 +379,26 @@ impl Config {
         });
         take!(metrics_listen, file.metrics.map(|m| Some(m.listen)));
         take!(shutdown_timeout, file.shutdown_timeout);
+        if let Some(mut tls) = file.tls {
+            if let Some(files) = tls.certificate.file.take() {
+                let files = files
+                    .into_vec()
+                    .into_iter()
+                    .map(|mut file| {
+                        file.key = path(file.key);
+                        file.certificates =
+                            units::OneOrMany::Many(file.certificates.into_vec().into_iter().map(path).collect());
+                        file
+                    })
+                    .collect();
+                tls.certificate.file = Some(units::OneOrMany::Many(files));
+            }
+            if let Some(acme) = &mut tls.certificate.acme {
+                acme.storage = path(acme.storage.clone());
+                acme.ca = acme.ca.take().map(path);
+            }
+            self.tls_config = tls;
+        }
         self.watch_config = file.watch.map(|watch| {
             let mut watch = watch.into_config();
             watch.paths = watch.paths.into_iter().map(path).collect();

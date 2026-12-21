@@ -19,6 +19,8 @@ static-php = ["hyperphp-sapi/static-php", "dep:ext-php-rs-build"]
 hyperphp-sapi.workspace = true
 hyperphp-tower = { workspace = true, features = ["metrics", "otel"] }
 brotli = "9.1"
+aws-lc-rs = "1.16"
+base64 = "0.22"
 bytes.workspace = true
 clap.workspace = true
 flate2 = "1.1"
@@ -32,14 +34,20 @@ libc.workspace = true
 mime = "0.3"
 nix = { workspace = true, features = ["hostname"] }
 notify = "9.0"
+parking_lot.workspace = true
 percent-encoding.workspace = true
 prometheus-client.workspace = true
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+reqwest = { workspace = true, features = ["json"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12", "logging"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_ignored = "0.1"
 serde_json = "1.0"
 serde_yaml = "0.9"
 socket2.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 tokio-util.workspace = true
 tower.workspace = true
 tower-http = { workspace = true, features = ["fs"] }
@@ -47,6 +55,7 @@ tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["json"] }
 toml = "1.0"
 trusted-proxies = "0.3"
+x509-parser = "0.18"
 
 [build-dependencies]
 ext-php-rs-build = { workspace = true, optional = true }
@@ -54,7 +63,8 @@ ext-php-rs-build = { workspace = true, optional = true }
 [dev-dependencies]
 flate2 = "1.1"
 md5 = "0.8"
-reqwest = { version = "0.13", default-features = false, features = ["blocking", "http2", "json", "form", "multipart"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "http2", "json", "form", "multipart", "rustls"] }
 
 [[test]]
 name = "server"

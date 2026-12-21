@@ -59,6 +59,8 @@ pub struct ServerOptions {
     pub header_read_timeout: Duration,
     pub shutdown_timeout: Duration,
     pub http: crate::pipeline::HttpOptions,
+    /// The TLS of the `tls://` listeners.
+    pub tls: Option<Arc<rustls::ServerConfig>>,
 }
 
 enum Stream {
@@ -149,7 +151,7 @@ fn accept(
         let mut fds = listeners
             .iter()
             .map(|(l, _)| match l {
-                Listener::Tcp(l) => PollFd::new(l.as_fd(), PollFlags::POLLIN),
+                Listener::Tcp(l) | Listener::Tls(l) => PollFd::new(l.as_fd(), PollFlags::POLLIN),
                 Listener::Unix(l) => PollFd::new(l.as_fd(), PollFlags::POLLIN),
             })
             .collect::<Vec<_>>();
@@ -180,7 +182,7 @@ fn accept(
             // Drains the backlog: one wakeup may stand for many connections.
             loop {
                 let accepted = match listener {
-                    Listener::Tcp(l) => l.accept().map(|(s, addr)| Stream::Tcp(s, addr)),
+                    Listener::Tcp(l) | Listener::Tls(l) => l.accept().map(|(s, addr)| Stream::Tcp(s, addr)),
                     Listener::Unix(l) => l.accept().map(|(s, _)| Stream::Unix(s)),
                 };
 
@@ -234,7 +236,7 @@ async fn serve(
                     ConnInfo {
                         local: local.addr,
                         peer: Some(peer),
-                        tls: false,
+                        tls: local.tls,
                         forwarded: None,
                     },
                 )
@@ -289,6 +291,25 @@ async fn conn_task(
 ) {
     let shutdown_timeout = options.shutdown_timeout;
     match io {
+        Io::Tcp(io) if info.tls => {
+            let Some(tls) = options.tls.clone() else {
+                return;
+            };
+            let accepted = tokio::time::timeout(
+                options.header_read_timeout,
+                tokio_rustls::TlsAcceptor::from(tls).accept(io),
+            );
+            let io = match accepted.await {
+                Ok(Ok(io)) => io,
+                Ok(Err(err)) => return tracing::debug!("TLS handshake failed: {err}"),
+                Err(_) => return tracing::debug!("TLS handshake timed out"),
+            };
+            // The authority checked the certificate of its challenge: nothing else comes.
+            if io.get_ref().1.alpn_protocol() == Some(crate::tls::ACME_TLS_ALPN) {
+                return;
+            }
+            conn::serve(io, info, app, options, builder, shutdown, shutdown_timeout).await;
+        }
         Io::Tcp(io) => conn::serve(io, info, app, options, builder, shutdown, shutdown_timeout).await,
         Io::Unix(io) => conn::serve(io, info, app, options, builder, shutdown, shutdown_timeout).await,
     }

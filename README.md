@@ -187,7 +187,39 @@ while (hyperphp_handle_request($handler)) {
   `x_forwarded_host: true`, `HTTP_HOST` and `SERVER_NAME` are the host of `X-Forwarded-Host`. The
   headers of a client that is not a trusted proxy change nothing. The traces and the access log
   have the same client.
-- HTTP/1.1 and HTTP/2 with prior knowledge (h2c).
+- HTTP/1.1 and HTTP/2 with prior knowledge (h2c), and HTTPS (below).
+
+## HTTPS
+
+`--listen tls://0.0.0.0:443` (or `https://`) serves HTTPS: TLS 1.2 and 1.3 with rustls and
+aws-lc-rs, the post-quantum key exchange (X25519MLKEM768) first, then HTTP/2 or HTTP/1.1 as ALPN
+chooses. PHP gets `HTTPS=on`. The certificate comes from:
+
+- files: `--tls-cert cert.pem --tls-key key.pem`, or `tls.certificate.file`, one entry per
+  certificate. Each one serves the names of its certificate (SNI, `*.domain` too), the first one
+  the clients that give no name or another one;
+- an ACME authority, Let's Encrypt by default (`tls.certificate.acme`), for its `domains`, with the
+  TLS-ALPN-01 challenge: the authority connects to port 443 of each name, and the `tls://` listener
+  answers with the certificate of the challenge. No other port, no file in the document root. The
+  server keeps the account and the certificate in `storage` (a file per certificate, readable by
+  its owner only), serves the stored one at once when it starts, and renews it 30 days before it
+  ends. The files win over it for the names they have;
+- without either, a certificate for `localhost` the server signs itself, for development (logged).
+
+```yaml
+listen: [":80", "tls://:443"]
+tls:
+  certificate:
+    file:                        # --tls-cert, --tls-key
+      - key: /etc/ssl/private/example.key
+        certificates: [/etc/ssl/example.crt]   # the certificate, then its chain
+    acme:
+      domains: [example.com, www.example.com]  # no wildcard: TLS-ALPN-01 cannot prove them
+      contacts: ["mailto:admin@example.com"]
+      directory_url: https://acme-v02.api.letsencrypt.org/directory  # the default
+      storage: /var/lib/hyperphp/acme          # the default
+      # ca: pebble.pem                         # an authority the system does not trust
+```
 
 ## Options
 
@@ -202,11 +234,13 @@ hyperphp [ROOT] [--config FILE | --no-config] [--listen ADDR]... [--mode auto|th
          [--metrics-listen ADDR]
          [--trace [--trace-function NAME]... [--no-default-trace-functions]
                   [--trace-sample RULE]... [--trace-redact-query NAME]...]
+         [--tls-cert FILE --tls-key FILE]
          [--export-logs] [--export-metrics] [--profile] [--watch PATH]... [--shutdown-timeout 30s]
          [--debug]
 ```
 
-`--listen` and `--metrics-listen` take `host:port`, `:port` or `unix:/path`. Durations take
+`--listen` takes `host:port`, `:port`, `tls://host:port` (HTTPS) or `unix:/path`,
+`--metrics-listen` the same without TLS. Durations take
 `ms`, `s` (the default), `m` or `h`, sizes `K`, `M` or `G`.
 
 PHP finds its php.ini as with the other SAPIs: `PHPRC`, then the configuration path PHP was built
@@ -228,7 +262,7 @@ over its `php.define`.
 
 ```yaml
 root: public                     # ROOT
-listen: [":8080", "unix:/run/hyperphp.sock"]
+listen: [":8080", "tls://:8443", "unix:/run/hyperphp.sock"]
 
 php:
   mode: auto                     # --mode
@@ -287,6 +321,10 @@ log:                             # stderr in text by default
   - output: file
     path: /var/log/hyperphp.log
     level: warn
+
+tls:                             # see HTTPS
+  certificate:
+    acme: { domains: [example.com], contacts: ["mailto:admin@example.com"] }
 
 watch: [src, config]             # --watch
 shutdown_timeout: 30s
