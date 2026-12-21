@@ -310,12 +310,13 @@ impl Pool {
         }
     }
 
-    /// Replaces the worker processes once their requests are done: they load the PHP code again.
-    /// Does nothing for PHP threads.
+    /// Loads the PHP code again: replaces the worker processes (and reads the php.ini again) once
+    /// their requests are done; the PHP threads start their worker script again after their
+    /// request, and compile the scripts of the requests as the opcache sees them change.
     pub fn reload(&self) {
         match &*self.0 {
             #[cfg(feature = "threads")]
-            Backend::Threads(_) => tracing::warn!("only the worker processes reload"),
+            Backend::Threads(pool) => pool.reload(),
             #[cfg(feature = "process")]
             Backend::Process(pool) => pool.reload(),
         }

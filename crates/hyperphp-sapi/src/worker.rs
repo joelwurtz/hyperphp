@@ -96,6 +96,12 @@ pub trait JobSource: Send + Sync {
 
     /// The server stops: no request comes any more. Takes no request.
     fn closed(&self) -> bool;
+
+    /// Changes when the workers must load the PHP code again: a worker script whose generation
+    /// changed since it started ends after its request, and starts again.
+    fn generation(&self) -> u64 {
+        0
+    }
 }
 
 /// The queue of the PHP threads of this process.
@@ -281,8 +287,10 @@ struct WorkerState {
     /// The queue closed: the server stops.
     closed: bool,
     max_memory: Option<u64>,
-    /// The script used more than `max_memory`: it starts again.
+    /// The script used more than `max_memory`, or the server reloads: it starts again.
     recycled: bool,
+    /// The generation of the jobs when the script started.
+    generation: u64,
 }
 
 thread_local! {
@@ -290,6 +298,9 @@ thread_local! {
     static SERVED: Cell<u64> = const { Cell::new(0) };
     /// Taken out while `hyperphp_handle_request` runs, so a nested call finds nothing.
     static WORKER: Cell<Option<Box<WorkerState>>> = const { Cell::new(None) };
+    /// A request taken by a worker script that ended to load the code again: the next one serves
+    /// it.
+    static PENDING: Cell<Option<Box<Context>>> = const { Cell::new(None) };
 }
 
 /// Runs the worker script, and starts it again when it ends, until the queue closes.
@@ -312,6 +323,7 @@ fn run_worker_script(jobs: &Arc<dyn JobSource>, script: &WorkerScript, max_memor
             closed: false,
             max_memory,
             recycled: false,
+            generation: jobs.generation(),
         });
 
         // SAFETY: the boot context lives in `state` until the SAPI deactivates for it, in
@@ -528,6 +540,15 @@ pub fn handle_request(handler: &ZendCallable) -> bool {
         // SAFETY: the worker script runs on this thread.
         unsafe { zend_unset_timeout() };
 
+        if state.jobs.generation() != state.generation {
+            tracing::info!("reloading the worker script");
+            state.recycled = true;
+            // SAFETY: the worker script runs on this thread, between two requests.
+            unsafe { start_idle(&mut state) };
+            WORKER.set(Some(state));
+            return false;
+        }
+
         if state.served > 0
             && let Some(max) = state.max_memory
         {
@@ -548,13 +569,27 @@ pub fn handle_request(handler: &ZendCallable) -> bool {
             }
         }
 
-        let Some(context) = state.jobs.recv() else {
+        let pending = PENDING.take();
+        let taken = pending.is_none();
+        let Some(context) = pending.or_else(|| state.jobs.recv()) else {
             state.closed = true;
             // SAFETY: the worker script runs on this thread, between two requests.
             unsafe { start_idle(&mut state) };
             WORKER.set(Some(state));
             return false;
         };
+
+        // The server reloaded while this worker waited: the request goes to the script started
+        // again.
+        if taken && state.jobs.generation() != state.generation {
+            tracing::info!("reloading the worker script");
+            PENDING.set(Some(context));
+            state.recycled = true;
+            // SAFETY: the worker script runs on this thread, between two requests.
+            unsafe { start_idle(&mut state) };
+            WORKER.set(Some(state));
+            return false;
+        }
 
         state.served += 1;
         // The SAPI ended the previous request: nothing points to it any more once the new one is

@@ -212,6 +212,15 @@ pub struct Config {
     #[arg(long, value_parser = parse_duration, default_value = "10s")]
     pub header_read_timeout: Duration,
 
+    /// Load the PHP code again when a file of this directory changes, as `SIGHUP` does: for
+    /// development. Repeatable.
+    #[arg(long, value_name = "PATH")]
+    pub watch: Vec<PathBuf>,
+
+    /// The watched paths, from `--watch` or the configuration file.
+    #[arg(skip)]
+    pub watch_config: Option<crate::watch::WatchConfig>,
+
     /// Log the debug messages.
     #[arg(long)]
     pub debug: bool,
@@ -262,6 +271,9 @@ impl Config {
 
     /// What the options set over the sections of the file.
     fn options(&mut self) {
+        if !self.watch.is_empty() {
+            self.watch_config.get_or_insert_default().paths = self.watch.clone();
+        }
         if self.sendfile || !self.sendfile_root.is_empty() {
             let sendfile = self.sendfile_config.get_or_insert_default();
             if !self.sendfile_root.is_empty() {
@@ -348,6 +360,11 @@ impl Config {
         });
         take!(metrics_listen, file.metrics.map(|m| Some(m.listen)));
         take!(shutdown_timeout, file.shutdown_timeout);
+        self.watch_config = file.watch.map(|watch| {
+            let mut watch = watch.into_config();
+            watch.paths = watch.paths.into_iter().map(path).collect();
+            watch
+        });
         self.debug |= file.debug.unwrap_or(false);
 
         match file.telemetry.trace {

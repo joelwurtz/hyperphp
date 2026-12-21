@@ -32,9 +32,30 @@ pub struct FileConfig {
     pub access_log: Option<crate::access_log::AccessLogConfig>,
     pub telemetry: Telemetry,
     pub log: Vec<LogOutput>,
+    pub watch: Option<Watch>,
     #[serde(deserialize_with = "units::duration")]
     pub shutdown_timeout: Option<Duration>,
     pub debug: Option<bool>,
+}
+
+/// `watch: [src, config]`, or with what to ignore.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum Watch {
+    Paths(OneOrMany<PathBuf>),
+    Config(crate::watch::WatchConfig),
+}
+
+impl Watch {
+    pub fn into_config(self) -> crate::watch::WatchConfig {
+        match self {
+            Self::Paths(paths) => crate::watch::WatchConfig {
+                paths: paths.into_vec(),
+                ignore: None,
+            },
+            Self::Config(config) => config,
+        }
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]

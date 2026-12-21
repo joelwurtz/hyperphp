@@ -75,6 +75,27 @@ queue: ring of requests in shared memory + pipe ──▶ a free worker reads a 
 
 All modes stop gracefully on `SIGTERM`, `SIGINT` or `SIGQUIT`: the requests in flight finish.
 
+`SIGHUP` loads the PHP code again: the worker processes are replaced, by a new zygote which
+reads the php.ini again; the PHP threads start their worker script again after their request (a
+thread waiting for one serves the next with the new code), and compile the scripts of the requests
+as the opcache sees them change.
+
+### Watch mode
+
+`--watch src --watch config` (or `watch:` in the configuration file) reloads as `SIGHUP` does when
+a file of these directories changes: for development, the worker mode then serves the code as it
+is written. Changes less than 200 ms apart make one reload. The changes in `.git`, `.idea`,
+`node_modules`, `var/cache`, `var/log`, `storage/framework` and `storage/logs` do not reload: the
+caches and logs the application writes would reload it again and again.
+
+```yaml
+watch: [src, config, templates]
+# or
+watch:
+  paths: [src, config]
+  ignore: [var/cache, generated]   # instead of the default ones
+```
+
 ## Worker mode
 
 `--worker public/index.php` starts the script once per PHP worker (a thread in `threads` mode, a
@@ -181,7 +202,8 @@ hyperphp [ROOT] [--config FILE | --no-config] [--listen ADDR]... [--mode auto|th
          [--metrics-listen ADDR]
          [--trace [--trace-function NAME]... [--no-default-trace-functions]
                   [--trace-sample RULE]... [--trace-redact-query NAME]...]
-         [--export-logs] [--export-metrics] [--profile] [--shutdown-timeout 30s] [--debug]
+         [--export-logs] [--export-metrics] [--profile] [--watch PATH]... [--shutdown-timeout 30s]
+         [--debug]
 ```
 
 `--listen` and `--metrics-listen` take `host:port`, `:port` or `unix:/path`. Durations take
@@ -266,6 +288,7 @@ log:                             # stderr in text by default
     path: /var/log/hyperphp.log
     level: warn
 
+watch: [src, config]             # --watch
 shutdown_timeout: 30s
 debug: false
 ```

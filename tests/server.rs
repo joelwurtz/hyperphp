@@ -1060,6 +1060,65 @@ fn slowlog_logs_the_stack_of_slow_requests() {
 }
 
 #[test]
+fn watch_reloads_the_code() {
+    for mode in modes() {
+        let root = std::env::temp_dir().join(format!("hyperphp-watch-{mode}-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("var/cache")).unwrap();
+        std::fs::write(root.join("version.php"), "<?php return 'v1';").unwrap();
+        // The version is read once, when the worker boots.
+        std::fs::write(
+            root.join("worker.php"),
+            "<?php $v = require __DIR__.'/version.php'; while (hyperphp_handle_request(function () use ($v) { echo $v; })) {}",
+        )
+        .unwrap();
+
+        let server = Server::start_in(
+            &root,
+            mode,
+            &[
+                "--workers",
+                "2",
+                "--worker",
+                "worker.php",
+                "--watch",
+                root.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(server.get("/").text().unwrap(), "v1", "{mode}");
+
+        // A cache the application writes does not reload it.
+        std::fs::write(root.join("var/cache/container.php"), "<?php").unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!server.log().contains("reloading"), "{mode}: {}", server.log());
+
+        std::fs::write(root.join("version.php"), "<?php return 'v2';").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut versions = Vec::new();
+        while Instant::now() < deadline {
+            let version = server.get("/").text().unwrap();
+            if version == "v2" {
+                break;
+            }
+            versions.push(version);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Once reloaded, every worker has the new code: none serves the old one.
+        assert!(versions.len() < 250, "{mode}: {}", server.log());
+        for _ in 0..10 {
+            assert_eq!(server.get("/").text().unwrap(), "v2", "{mode}");
+        }
+        assert!(
+            server.log().contains("version.php changed, reloading"),
+            "{mode}: {}",
+            server.log()
+        );
+
+        drop(server);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
 fn prometheus_metrics() {
     for mode in modes() {
         let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();

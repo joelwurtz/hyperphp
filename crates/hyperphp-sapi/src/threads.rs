@@ -5,7 +5,7 @@ use std::{
     cell::Cell,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     thread::JoinHandle,
 };
@@ -44,6 +44,7 @@ impl ThreadPool {
             jobs: queue,
             busy: AtomicUsize::new(0),
             ready: AtomicUsize::new(0),
+            generation: AtomicU64::new(0),
         });
         let options = Arc::new(options);
         let workers = workers.max(1);
@@ -96,6 +97,13 @@ impl ThreadPool {
         }
     }
 
+    /// The worker scripts end after their request, and start again: they load the PHP code again.
+    /// The scripts of the requests compile again as the opcache sees them change
+    /// (`opcache.validate_timestamps`).
+    pub fn reload(&self) {
+        self.queue.generation.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Stops the PHP threads once the queue is empty, then PHP. The senders taken with
     /// [`sender`](Self::sender) must be gone.
     pub fn shutdown(&self) {
@@ -115,6 +123,8 @@ struct Queue {
     jobs: flume::Receiver<Job>,
     busy: AtomicUsize,
     ready: AtomicUsize,
+    /// Bumped by [`ThreadPool::reload`].
+    generation: AtomicU64,
 }
 
 thread_local! {
@@ -140,5 +150,9 @@ impl JobSource for Queue {
 
     fn closed(&self) -> bool {
         JobSource::closed(&self.jobs)
+    }
+
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Relaxed)
     }
 }

@@ -10,6 +10,7 @@ mod resolve;
 mod sendfile;
 mod server;
 mod signals;
+mod watch;
 
 use std::{process::ExitCode, time::Duration};
 
@@ -257,6 +258,17 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    if let Some(watch) = &config.watch_config {
+        let reloaded = pool.clone();
+        if let Err(err) = watch::start(watch, move || reloaded.reload()) {
+            tracing::error!("{err}");
+            shutdown.cancel();
+            server.join();
+            pool.shutdown(Duration::ZERO);
+            return ExitCode::FAILURE;
+        }
+    }
 
     let addresses = config
         .listen
