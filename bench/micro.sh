@@ -8,6 +8,7 @@ source "$(dirname "$0")/lib.sh"
 
 APP_ROOT=$BENCH/micro
 HP_WORKER=worker/hyperphp.php
+SW_SERVER=worker/swoole.php
 FP_WORKER=$BENCH/micro/worker/frankenphp.php
 FP_WORKER_MATCH='*.php'
 CHECK_ROUTE=/hello.php

@@ -3,6 +3,7 @@
 #   HP_WORKER       worker script of hyperphp, relative to APP_ROOT
 #   FP_WORKER       worker script of FrankenPHP, absolute
 #   FP_WORKER_MATCH requests FrankenPHP sends to its worker (empty: the front controller ones)
+#   SW_SERVER       Swoole server script, relative to APP_ROOT
 #   CHECK_ROUTE     a route that answers 200 once the server is up
 #   SCENARIOS       "route:concurrency" pairs
 #   SMOKE_ROUTES    routes compared between the servers in smoke mode
@@ -30,6 +31,9 @@ HYPERPHP_THREADS=${HYPERPHP_THREADS:-$REPO/target/zts/release/hyperphp}
 HYPERPHP_PROCESS=${HYPERPHP_PROCESS:-$REPO/target/release/hyperphp}
 FRANKENPHP=${FRANKENPHP:-$RUN/bin/frankenphp}
 PHP_FPM=${PHP_FPM:-php-fpm}
+# The PHP CLI that runs Swoole, and its extension when it is not in that PHP's php.ini.
+SWOOLE_PHP=${SWOOLE_PHP:-php}
+SWOOLE_EXT=${SWOOLE_EXT:-}
 # The Go runtime of FrankenPHP: by default it leaves the server CPUs about 15 % idle. Two Go
 # threads per CPU and a less frequent GC keep them busy (+15 to +30 % requests).
 FRANKENPHP_ENV=${FRANKENPHP_ENV:-GOMAXPROCS=$((2 * $(taskset -c "$SERVER_CPUS" nproc))) GOGC=400}
@@ -151,6 +155,13 @@ start_server() {
       "${cpus[@]}" "$HYPERPHP_PROCESS" "$APP_ROOT" -l "127.0.0.1:$PORT" --mode process -w "$WORKERS" --io-threads 4 "${HYPERPHP_ARGS[@]}" > "$log" 2>&1 & ;;
     hyperphp-process-worker)
       "${cpus[@]}" "$HYPERPHP_PROCESS" "$APP_ROOT" -l "127.0.0.1:$PORT" --mode process -w "$WORKERS" --io-threads 4 --worker "$HP_WORKER" "${HYPERPHP_ARGS[@]}" > "$log" 2>&1 & ;;
+    swoole|swoole-hook|swoole-process|swoole-process-hook)
+      # The CLI SAPI leaves opcache off unless opcache.enable_cli is set.
+      local mode=base hook=0
+      [[ $server == *-process* ]] && mode=process
+      [[ $server == *-hook ]] && hook=1
+      "${cpus[@]}" env PORT="$PORT" WORKERS="$WORKERS" PID_FILE="$RUN/swoole.pid" SWOOLE_MODE=$mode SWOOLE_HOOK=$hook \
+        "$SWOOLE_PHP" -n ${SWOOLE_EXT:+-d extension="$SWOOLE_EXT"} -d opcache.enable_cli=1 "$APP_ROOT/$SW_SERVER" > "$log" 2>&1 & ;;
     *)
       echo "unknown server $server" >&2
       return 1 ;;
@@ -167,6 +178,7 @@ start_server() {
 
 stop_server() {
   # The kernel cuts process names to 15 characters: `frankenphp-linux-x86_64-gnu` is `frankenphp-linu`.
+  [ -f "$RUN/swoole.pid" ] && { kill "$(cat "$RUN/swoole.pid")" 2> /dev/null; rm -f "$RUN/swoole.pid"; }
   pkill -x frankenphp-linu; pkill -x frankenphp; pkill -x hyperphp; pkill -x nginx; pkill -x php-fpm
   for _ in $(seq 100); do
     port_in_use || return 0

@@ -99,6 +99,12 @@ SERVERS="nginx-fpm hyperphp-process" WORKERS=24 DURATION=30s bench/micro.sh
 | `PHP_FPM` | `php-fpm` |
 | `HYPERPHP_THREADS`, `HYPERPHP_PROCESS`, `FRANKENPHP` | `target/zts/release/hyperphp`, `target/release/hyperphp`, `bench/.run/bin/frankenphp` |
 | `HYPERPHP_ARGS` | more hyperphp options, as `-d opcache.jit=tracing` |
+| `SWOOLE_PHP`, `SWOOLE_EXT` | `php`, none: the PHP CLI of the Swoole servers, and the path of its extension when its php.ini does not load it |
+
+`SERVERS` also takes the Swoole servers, not run by default: `swoole` (`SWOOLE_BASE`, each worker
+accepts its connections), `swoole-process` (a master hands the requests to the workers), and
+`swoole-hook`, `swoole-process-hook` with the blocking functions as coroutines. Their scripts
+(`micro/worker/swoole.php`, `symfony/public/swoole.php`) serve the same routes.
 
 The results go to `bench/.run/*.csv`, the logs of the servers to `bench/.run/logs/`.
 

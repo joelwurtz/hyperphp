@@ -10,6 +10,7 @@ source "$BENCH/db.sh"
 
 APP_ROOT=$BENCH/symfony/public
 HP_WORKER=hyperphp.php
+SW_SERVER=swoole.php
 FP_WORKER=$BENCH/symfony/public/index.php
 FP_WORKER_MATCH=
 CHECK_ROUTE=/hello
