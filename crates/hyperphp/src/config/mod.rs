@@ -47,10 +47,15 @@ pub struct Config {
     #[arg(long, value_enum, default_value_t = Mode::Auto)]
     pub mode: Mode,
 
-    /// PHP workers: threads in `threads` mode, processes otherwise. Defaults to twice the
-    /// number of CPUs.
-    #[arg(short, long)]
-    pub workers: Option<usize>,
+    /// PHP workers: threads in `threads` mode, processes otherwise, or `MIN..MAX` to scale between:
+    /// more while requests wait, fewer once some are idle. Defaults to twice the number of CPUs.
+    #[arg(short, long, value_name = "N|MIN..MAX")]
+    pub workers: Option<units::WorkerCount>,
+
+    /// With `--workers MIN..MAX`, a worker that waits for a request longer than this stops, down to
+    /// `MIN`.
+    #[arg(long, value_parser = parse_duration, default_value = "10s")]
+    pub worker_idle_timeout: Duration,
 
     /// Threads serving the HTTP connections. Defaults to the number of CPUs.
     #[arg(long)]
@@ -248,8 +253,14 @@ pub struct Config {
 }
 
 impl Config {
+    /// The workers at the start.
     pub fn workers(&self) -> usize {
-        self.workers.unwrap_or_else(|| cpus() * 2).max(1)
+        match self.workers {
+            Some(units::WorkerCount::Fixed(n)) => n,
+            Some(units::WorkerCount::Range(min, _)) => min,
+            None => cpus() * 2,
+        }
+        .max(1)
     }
 
     pub fn io_threads(&self) -> usize {
@@ -356,6 +367,7 @@ impl Config {
         self.defines = defines;
 
         take!(workers, file.workers.count.map(Some));
+        take!(worker_idle_timeout, file.workers.idle_timeout);
         take!(max_requests, file.workers.max_requests);
         take!(max_memory, file.workers.max_memory.map(Some));
         if let Some(slowlog) = file.workers.slowlog {

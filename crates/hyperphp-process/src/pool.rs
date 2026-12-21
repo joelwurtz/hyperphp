@@ -39,7 +39,7 @@ use hyperphp_sapi::{
         BodyChunk, BodyIncomplete, Job, Link, RequestBody, ResponseHead, ResponseStart, ResponseWriter,
         STREAM_CHANNEL_SIZE, SharedLink, respond_status,
     },
-    worker::{JobSource, PoolStats, WorkerOptions},
+    worker::{Autoscale, JobSource, PoolStats, WorkerOptions},
 };
 use nix::{
     errno::Errno,
@@ -113,6 +113,12 @@ impl Ring {
         self.atomic(64)
     }
 
+    /// The workers of this generation: the master adds some while requests wait, an idle worker
+    /// takes itself off before it exits, down to the minimum. The master starts workers up to it.
+    fn workers(&self) -> &AtomicU64 {
+        self.atomic(32)
+    }
+
     fn sequence(&self, position: u64) -> &AtomicU64 {
         self.atomic(RING_HEADER + (position & self.mask) as usize * 16)
     }
@@ -184,12 +190,14 @@ struct Queue {
 }
 
 impl Queue {
-    fn new(generation: u64) -> io::Result<Self> {
+    fn new(generation: u64, workers: usize) -> io::Result<Self> {
         let (take, tokens) = pipe()?;
         set_nonblocking(&tokens)?;
+        let ring = Ring::create()?;
+        ring.workers().store(workers as u64, Ordering::Relaxed);
         Ok(Self {
             generation,
-            ring: Ring::create()?,
+            ring,
             tokens,
             take,
         })
@@ -260,6 +268,9 @@ pub struct ProcessPoolConfig {
     pub options: WorkerOptions,
     /// Requests a worker serves before it is replaced (0: never).
     pub max_requests: u64,
+    /// Between `min` and `max` workers instead of `workers`: more while requests wait, fewer once
+    /// some wait for requests longer than `idle`.
+    pub autoscale: Option<Autoscale>,
     /// Each worker process exports its logs with OTLP (`otel` feature, [`otel::log_layer`](crate::otel::log_layer)).
     pub export_logs: bool,
 }
@@ -282,7 +293,7 @@ pub struct ProcessPool {
     /// The requests and the new sockets of the attached threads, until they attach.
     attachable: Mutex<Vec<(usize, mpsc::UnboundedReceiver<Job>, NewSockets)>>,
     slots: Slots,
-    workers: usize,
+    autoscale: Option<Autoscale>,
     /// The requests, `SLOT_SIZE` bytes per slot.
     requests: Shm,
     queue: RwLock<Arc<Queue>>,
@@ -351,9 +362,12 @@ impl ProcessPool {
             lanes,
             attachable: Mutex::new(attachable),
             slots: Slots::create(slots)?,
-            workers: config.workers.max(1),
+            autoscale: config.autoscale,
             requests: Shm::create(slots * SLOT_SIZE)?,
-            queue: RwLock::new(Arc::new(Queue::new(0)?)),
+            queue: RwLock::new(Arc::new(Queue::new(
+                0,
+                config.autoscale.map_or(config.workers, |scale| scale.min).max(1),
+            )?)),
             jobs: RwLock::new(Some(Jobs {
                 io_threads: jobs,
                 attached: Vec::new(),
@@ -367,6 +381,7 @@ impl ProcessPool {
                 options: config.options,
                 max_requests: config.max_requests,
                 export_logs: config.export_logs,
+                autoscale: config.autoscale,
             },
             wake,
             reload: AtomicBool::new(false),
@@ -391,10 +406,9 @@ impl ProcessPool {
         let zygote = Zygote::start(&pool.zygote)?;
         let monitor = {
             let pool = pool.clone();
-            std::thread::Builder::new().name("php-monitor".into()).spawn(move || {
-                let workers = pool.workers;
-                pool.run_monitor(zygote, &wake_read, workers)
-            })?
+            std::thread::Builder::new()
+                .name("php-monitor".into())
+                .spawn(move || pool.run_monitor(zygote, &wake_read))?
         };
         *pool.monitor.lock() = Some(monitor);
 
@@ -432,7 +446,7 @@ impl ProcessPool {
     pub fn stats(&self) -> PoolStats {
         let (queued, busy) = self.slots.states();
         PoolStats {
-            workers: self.workers,
+            workers: self.queue.read().ring.workers().load(Ordering::Relaxed) as usize,
             busy,
             queued,
             ready: self.ready.load(Ordering::Relaxed),
@@ -506,7 +520,7 @@ impl ProcessPool {
     }
 
     /// Starts the workers and replaces them as they exit, on its own thread.
-    fn run_monitor(self: Arc<Self>, mut zygote: Zygote, wake: &OwnedFd, target: usize) {
+    fn run_monitor(self: Arc<Self>, mut zygote: Zygote, wake: &OwnedFd) {
         struct Live {
             generation: u64,
             /// The worker writes a byte when it asks for its first request. Closed by the kernel
@@ -522,6 +536,10 @@ impl ProcessPool {
             let mut failing = false;
             if !self.stopping.load(Ordering::SeqCst) {
                 let running = live.iter().filter(|w| w.generation == queue.generation).count();
+                if let Some(scale) = self.autoscale {
+                    self.scale_up(&queue, running, scale);
+                }
+                let target = queue.ring.workers().load(Ordering::Relaxed) as usize;
                 for _ in running..target {
                     match self.spawn(&mut zygote, &queue) {
                         Ok(control) => live.push(Live {
@@ -541,7 +559,12 @@ impl ProcessPool {
             let mut fds = Vec::with_capacity(live.len() + 1);
             fds.push(PollFd::new(wake.as_fd(), PollFlags::POLLIN));
             fds.extend(live.iter().map(|w| PollFd::new(w.control.as_fd(), PollFlags::POLLIN)));
-            let timeout = if failing { 1000u16 } else { 5000 };
+            // While it scales, it checks the queue often.
+            let timeout = match (failing, self.autoscale) {
+                (true, _) => 1000u16,
+                (false, Some(_)) => 20,
+                (false, None) => 5000,
+            };
             if poll(&mut fds, PollTimeout::from(timeout)).is_err() {
                 continue;
             }
@@ -595,7 +618,8 @@ impl ProcessPool {
 
             if self.reload.swap(false, Ordering::SeqCst) {
                 tracing::info!("reloading the worker processes");
-                match (Zygote::start(&self.zygote), Queue::new(queue.generation + 1)) {
+                let workers = queue.ring.workers().load(Ordering::Relaxed) as usize;
+                match (Zygote::start(&self.zygote), Queue::new(queue.generation + 1, workers)) {
                     (Ok(new_zygote), Ok(new_queue)) => {
                         // The IO threads push under the read lock: nothing goes in the old queue
                         // after its stops.
@@ -610,6 +634,19 @@ impl ProcessPool {
                 }
             }
         }
+    }
+
+    /// Adds workers while requests wait and every worker is busy: as many as run, at most, up to the
+    /// maximum.
+    fn scale_up(&self, queue: &Queue, running: usize, scale: Autoscale) {
+        let (queued, busy) = self.slots.states();
+        let workers = queue.ring.workers().load(Ordering::Relaxed) as usize;
+        if queued == 0 || busy < running || running < workers || workers >= scale.max {
+            return;
+        }
+        let more = queued.min(running.max(1)).min(scale.max - workers);
+        queue.ring.workers().fetch_add(more as u64, Ordering::Relaxed);
+        tracing::debug!("{} worker processes: requests wait", workers + more);
     }
 
     /// Starts a worker on `queue`, returns its control socket.
@@ -1074,6 +1111,7 @@ pub struct WorkerJobs {
     max_requests: u64,
     /// Above this private memory after a request, the worker stops to be replaced.
     max_memory: Option<u64>,
+    autoscale: Option<Autoscale>,
     served: AtomicU64,
     /// The master knows this worker asked for a request.
     announced: AtomicBool,
@@ -1082,7 +1120,13 @@ pub struct WorkerJobs {
 impl WorkerJobs {
     /// `fds`: the table, the requests, the ring, the pipe, the control socket, then a socket per
     /// IO thread.
-    pub fn new(params: &[u8], fds: Vec<OwnedFd>, max_requests: u64, max_memory: Option<u64>) -> io::Result<Self> {
+    pub fn new(
+        params: &[u8],
+        fds: Vec<OwnedFd>,
+        max_requests: u64,
+        max_memory: Option<u64>,
+        autoscale: Option<Autoscale>,
+    ) -> io::Result<Self> {
         let id = u32::from_le_bytes(
             params
                 .get(..4)
@@ -1115,6 +1159,7 @@ impl WorkerJobs {
             })),
             max_requests,
             max_memory,
+            autoscale,
             served: AtomicU64::new(0),
             announced: AtomicBool::new(false),
         })
@@ -1144,6 +1189,12 @@ impl JobSource for WorkerJobs {
             if !self.announced.swap(true, Ordering::Relaxed) {
                 // SAFETY: writes one byte from a valid buffer. The master reads it.
                 unsafe { libc::write(self.control.as_raw_fd(), [1u8].as_ptr().cast(), 1) };
+            }
+
+            if let Some(scale) = self.autoscale
+                && !self.wait_or_retire(scale)
+            {
+                return None;
             }
 
             let mut token = [0; 1];
@@ -1227,6 +1278,32 @@ fn private_memory() -> Option<u64> {
 }
 
 impl WorkerJobs {
+    /// Waits for a request: `false` once this worker waited longer than `scale.idle` and took
+    /// itself off the workers, above the minimum. The read of the request may still wait, when
+    /// another worker took it.
+    fn wait_or_retire(&self, scale: Autoscale) -> bool {
+        let idle = PollTimeout::try_from(scale.idle).unwrap_or(PollTimeout::MAX);
+        loop {
+            let mut fds = [PollFd::new(self.take.as_fd(), PollFlags::POLLIN)];
+            match poll(&mut fds, idle) {
+                Ok(0) => {}
+                Ok(_) => return true,
+                Err(Errno::EINTR) => continue,
+                Err(_) => return true,
+            }
+            let workers = self.ring.workers();
+            let current = workers.load(Ordering::Relaxed);
+            if current > scale.min as u64
+                && workers
+                    .compare_exchange(current, current - 1, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+            {
+                tracing::debug!("{} worker processes: one was idle", current - 1);
+                return false;
+            }
+        }
+    }
+
     fn read_request(&self, link: &mut WorkerLink, slot: usize) -> io::Result<std::borrow::Cow<'_, [u8]>> {
         let offset = slot * SLOT_SIZE;
         if offset + SLOT_SIZE > self.requests.len() {

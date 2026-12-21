@@ -66,6 +66,7 @@ pub struct PoolBuilder {
     worker: Option<(PathBuf, PathBuf)>,
     max_requests: u64,
     max_memory: Option<u64>,
+    autoscale: Option<hyperphp_sapi::worker::Autoscale>,
     io_threads: usize,
     attached_threads: usize,
     queue_size: usize,
@@ -82,6 +83,7 @@ impl Default for PoolBuilder {
             worker: None,
             max_requests: 0,
             max_memory: None,
+            autoscale: None,
             io_threads: cpus.div_ceil(4),
             attached_threads: 0,
             queue_size: 1024,
@@ -132,6 +134,19 @@ impl PoolBuilder {
     /// Requests a worker process serves before it is replaced (0, the default: never).
     pub fn max_requests(mut self, max_requests: u64) -> Self {
         self.max_requests = max_requests;
+        self
+    }
+
+    /// Between `min` and `max` workers instead of [`workers`](Self::workers): `min` at the start,
+    /// more while requests wait and every worker is busy, and a worker that waited for a request
+    /// longer than `idle` stops, down to `min`.
+    pub fn autoscale(mut self, min: usize, max: usize, idle: Duration) -> Self {
+        let min = min.max(1);
+        self.autoscale = Some(hyperphp_sapi::worker::Autoscale {
+            min,
+            max: max.max(min),
+            idle,
+        });
         self
     }
 
@@ -238,7 +253,13 @@ impl PoolBuilder {
     #[cfg(feature = "threads")]
     pub fn start_threads(self) -> Result<Pool, PoolError> {
         let options = self.options()?;
-        let pool = hyperphp_sapi::threads::ThreadPool::start(&self.engine, self.workers, self.queue_size, options)?;
+        let pool = hyperphp_sapi::threads::ThreadPool::start(
+            &self.engine,
+            self.workers,
+            self.queue_size,
+            options,
+            self.autoscale,
+        )?;
         Ok(Pool(Arc::new(Backend::Threads(pool)), self.recorded()))
     }
 
@@ -256,6 +277,7 @@ impl PoolBuilder {
             options,
             max_requests: self.max_requests,
             export_logs: self.export_logs,
+            autoscale: self.autoscale,
         })?;
         Ok(Pool(Arc::new(Backend::Process(pool)), recorded))
     }

@@ -304,9 +304,12 @@ fn main() -> ExitCode {
         PoolMode::Threads => "PHP threads",
         PoolMode::Process => "PHP worker processes",
     };
+    let count = match config.workers {
+        Some(config::units::WorkerCount::Range(min, max)) => format!("{min} to {max}"),
+        _ => config.workers().to_string(),
+    };
     tracing::info!(
-        "listening on {addresses}, {} {workers}, {} HTTP threads",
-        config.workers(),
+        "listening on {addresses}, {count} {workers}, {} HTTP threads",
         config.io_threads()
     );
 
@@ -348,6 +351,9 @@ fn start_pool(config: &Config, root: &std::path::Path, mode: PoolMode) -> Result
         .attached_threads(config.io_threads())
         .queue_size(config.queue_size)
         .max_requests(config.max_requests);
+    if let Some(config::units::WorkerCount::Range(min, max)) = config.workers {
+        pool = pool.autoscale(min, max, config.worker_idle_timeout);
+    }
     if let Some(timeout) = config.slowlog {
         pool = pool.slowlog(hyperphp_tower::SlowlogConfig {
             timeout,

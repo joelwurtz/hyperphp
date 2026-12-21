@@ -371,6 +371,7 @@ pub struct ZygoteConfig {
     pub options: WorkerOptions,
     pub max_requests: u64,
     pub export_logs: bool,
+    pub autoscale: Option<hyperphp_sapi::worker::Autoscale>,
 }
 
 pub fn encode_zygote_config(config: &ZygoteConfig) -> Vec<u8> {
@@ -417,6 +418,15 @@ pub fn encode_zygote_config(config: &ZygoteConfig) -> Vec<u8> {
     e.0.extend_from_slice(&config.max_requests.to_le_bytes());
     e.0.extend_from_slice(&config.options.max_memory.unwrap_or(0).to_le_bytes());
     e.u8(u8::from(config.export_logs));
+    match config.autoscale {
+        Some(scale) => {
+            e.u8(1);
+            e.0.extend_from_slice(&(scale.min as u64).to_le_bytes());
+            e.0.extend_from_slice(&(scale.max as u64).to_le_bytes());
+            e.0.extend_from_slice(&u64::try_from(scale.idle.as_millis()).unwrap_or(u64::MAX).to_le_bytes());
+        }
+        None => e.u8(0),
+    }
     e.0
 }
 
@@ -468,6 +478,14 @@ pub fn decode_zygote_config(data: &[u8]) -> io::Result<ZygoteConfig> {
     let max_requests = u64::from_le_bytes(d.array()?);
     let max_memory = Some(u64::from_le_bytes(d.array()?)).filter(|&max| max > 0);
     let export_logs = d.u8()? != 0;
+    let autoscale = match d.u8()? {
+        0 => None,
+        _ => Some(hyperphp_sapi::worker::Autoscale {
+            min: u64::from_le_bytes(d.array()?) as usize,
+            max: u64::from_le_bytes(d.array()?) as usize,
+            idle: std::time::Duration::from_millis(u64::from_le_bytes(d.array()?)),
+        }),
+    };
 
     Ok(ZygoteConfig {
         engine: EngineConfig {
@@ -482,6 +500,7 @@ pub fn decode_zygote_config(data: &[u8]) -> io::Result<ZygoteConfig> {
         options: WorkerOptions { script, max_memory },
         max_requests,
         export_logs,
+        autoscale,
     })
 }
 

@@ -104,23 +104,37 @@ pub trait JobSource: Send + Sync {
     }
 }
 
+/// How many workers a pool runs: between `min` and `max`, more while requests wait for a worker,
+/// fewer once some wait for requests longer than `idle`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Autoscale {
+    pub min: usize,
+    pub max: usize,
+    pub idle: Duration,
+}
+
+/// The context of a request of this process.
+pub(crate) fn context(job: Job) -> Box<Context> {
+    let Job {
+        info,
+        server_vars,
+        body,
+        respond,
+        deadline: _,
+    } = job;
+
+    Box::new(Context {
+        writer: ResponseWriter::new(respond, info.head_only),
+        info,
+        server_vars,
+        body,
+    })
+}
+
 /// The queue of the PHP threads of this process.
 impl JobSource for flume::Receiver<Job> {
     fn recv(&self) -> Option<Box<Context>> {
-        let Job {
-            info,
-            server_vars,
-            body,
-            respond,
-            deadline: _,
-        } = flume::Receiver::recv(self).ok()?;
-
-        Some(Box::new(Context {
-            writer: ResponseWriter::new(respond, info.head_only),
-            info,
-            server_vars,
-            body,
-        }))
+        flume::Receiver::recv(self).ok().map(context)
     }
 
     fn closed(&self) -> bool {

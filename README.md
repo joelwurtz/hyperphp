@@ -73,6 +73,11 @@ queue: ring of requests in shared memory + pipe ──▶ a free worker reads a 
   `--max-memory SIZE` after a request. `SIGHUP` starts a new zygote, which reads the php.ini
   again, and replaces every worker once the requests queued before are served.
 
+`--workers 4..32` scales the workers, in both modes: 4 at the start, more while requests wait
+and every worker is busy (as many as run at most every 20 ms, up to 32), and a worker that waited
+for a request longer than `--worker-idle-timeout` (10 s) stops, down to 4. In worker mode, a new
+worker boots its script before its first request. `hyperphp_workers` follows the count.
+
 All modes stop gracefully on `SIGTERM`, `SIGINT` or `SIGQUIT`: the requests in flight finish.
 
 `SIGHUP` loads the PHP code again: the worker processes are replaced, by a new zygote which
@@ -225,7 +230,7 @@ tls:
 
 ```
 hyperphp [ROOT] [--config FILE | --no-config] [--listen ADDR]... [--mode auto|threads|process]
-         [--workers N] [--io-threads N] [--max-requests N] [--max-memory SIZE] [--queue-size N]
+         [--workers N|MIN..MAX [--worker-idle-timeout 10s]] [--io-threads N] [--max-requests N] [--max-memory SIZE] [--queue-size N]
          [--queue-timeout 30s] [--slowlog DURATION [--slowlog-max-frames 50]]
          [--body-buffer-size 1M] [--header-read-timeout 10s] [--trusted-proxy NETWORK]...
          [--access-log OUTPUT] [--compress] [--sendfile [--sendfile-root DIR]...]
@@ -275,7 +280,8 @@ php:
   fallback: index.php
 
 workers:
-  count: 16                      # --workers
+  count: 16                      # --workers, or "4..32" (or {min: 4, max: 32}) to scale
+  idle_timeout: 10s              # --worker-idle-timeout
   max_requests: 1000
   max_memory: 256M               # --max-memory
   slowlog:

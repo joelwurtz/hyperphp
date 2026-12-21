@@ -19,6 +19,7 @@
 //!         options: Default::default(),
 //!         max_requests: 0,
 //!         export_logs: false,
+//!         autoscale: None,
 //!     })
 //!     .expect("cannot start the worker processes");
 //!     // pool.submit(job) from any thread, then:

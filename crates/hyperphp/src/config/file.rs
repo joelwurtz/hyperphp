@@ -104,7 +104,9 @@ impl Scalar {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct Workers {
-    pub count: Option<usize>,
+    pub count: Option<units::WorkerCount>,
+    #[serde(deserialize_with = "units::duration")]
+    pub idle_timeout: Option<Duration>,
     pub max_requests: Option<u64>,
     pub max_memory: Option<ByteSize>,
     pub slowlog: Option<Slowlog>,
@@ -331,7 +333,7 @@ mod tests {
                 matches!(config.listen.as_deref(), Some([ListenAddr::Tcp(a)]) if a.port() == 8081),
                 "{name}"
             );
-            assert_eq!(config.workers.count, Some(4), "{name}");
+            assert_eq!(config.workers.count, Some(units::WorkerCount::Fixed(4)), "{name}");
             assert_eq!(config.queue.timeout, Some(Duration::from_secs(5)), "{name}");
             assert_eq!(config.php.define["memory_limit"].to_ini(), "256M", "{name}");
             assert_eq!(config.php.define["display_errors"].to_ini(), "0", "{name}");

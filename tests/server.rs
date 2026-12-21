@@ -1379,6 +1379,57 @@ fn watch_reloads_the_code() {
 }
 
 #[test]
+fn workers_scale_with_the_load() {
+    for mode in modes() {
+        let port = free_port();
+        let address = format!("127.0.0.1:{port}");
+        let server = Server::start(
+            mode,
+            &[
+                "--workers",
+                "1..4",
+                "--worker-idle-timeout",
+                "500ms",
+                "--metrics-listen",
+                &address,
+            ],
+        );
+        assert_eq!(metric(port, "hyperphp_workers"), 1.0, "{mode}");
+
+        // 4 requests of 1 s at once: one worker would take 4 s.
+        let start = Instant::now();
+        let url = server.url("/sleep.php?us=1000000");
+        let clients = (0..4)
+            .map(|_| {
+                let url = url.clone();
+                std::thread::spawn(move || client().get(url).send().unwrap().text().unwrap())
+            })
+            .collect::<Vec<_>>();
+        let pids = clients
+            .into_iter()
+            .map(|client| client.join().unwrap())
+            .collect::<std::collections::HashSet<_>>();
+        assert!(
+            start.elapsed() < Duration::from_millis(2500),
+            "{mode}: {:?}",
+            start.elapsed()
+        );
+        if mode == "process" {
+            assert!(pids.len() >= 2, "{mode}: {pids:?}");
+        }
+        assert!(metric(port, "hyperphp_workers") >= 2.0, "{mode}");
+
+        // Idle, the pool goes back to its minimum.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while metric(port, "hyperphp_workers") > 1.0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(metric(port, "hyperphp_workers"), 1.0, "{mode}: {}", server.log());
+        assert_eq!(server.get("/sleep.php?us=1").status(), 200, "{mode}");
+    }
+}
+
+#[test]
 fn prometheus_metrics() {
     for mode in modes() {
         let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();

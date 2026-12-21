@@ -380,9 +380,10 @@ impl Client {
         Ok(self.signed(url, "")?.text()?)
     }
 
-    /// Posts `payload` signed, again once with a new nonce when the authority refuses the one used.
+    /// Posts `payload` signed, again with a new nonce when the authority refuses the one used.
     fn signed(&mut self, url: &str, payload: &str) -> Result<reqwest::blocking::Response, AcmeError> {
-        for attempt in 0..2 {
+        const ATTEMPTS: usize = 5;
+        for attempt in 1..=ATTEMPTS {
             let body = self.jws(url, payload)?;
             let response = self
                 .http
@@ -396,7 +397,7 @@ impl Client {
             }
             let status = response.status();
             let problem: Value = response.json().unwrap_or(Value::Null);
-            if attempt == 0 && problem["type"] == "urn:ietf:params:acme:error:badNonce" {
+            if attempt < ATTEMPTS && problem["type"] == "urn:ietf:params:acme:error:badNonce" {
                 continue;
             }
             return Err(format!("{url}: {status} {problem}").into());

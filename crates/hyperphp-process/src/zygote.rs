@@ -226,7 +226,13 @@ fn run(fd: RawFd) -> i32 {
                 unsafe { libc::close(socket.as_raw_fd()) };
                 engine.init_worker_process();
 
-                let jobs = match WorkerJobs::new(&message, fds, config.max_requests, config.options.max_memory) {
+                let jobs = match WorkerJobs::new(
+                    &message,
+                    fds,
+                    config.max_requests,
+                    config.options.max_memory,
+                    config.autoscale,
+                ) {
                     Ok(jobs) => Arc::new(jobs) as Arc<dyn JobSource>,
                     Err(err) => {
                         tracing::error!("cannot start a worker process: {err}");

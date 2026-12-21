@@ -53,6 +53,55 @@ impl fmt::Display for ByteSize {
     }
 }
 
+/// A number of PHP workers, or a range they scale in: `16`, `4..32`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerCount {
+    Fixed(usize),
+    Range(usize, usize),
+}
+
+impl FromStr for WorkerCount {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, String> {
+        let number = |n: &str| {
+            n.trim()
+                .parse::<usize>()
+                .ok()
+                .filter(|&n| n > 0)
+                .ok_or_else(|| format!("invalid number of workers `{value}`: a number above 0, or MIN..MAX"))
+        };
+        match value.split_once("..") {
+            Some((min, max)) => {
+                let (min, max) = (number(min)?, number(max)?);
+                if min > max {
+                    return Err(format!("invalid number of workers `{value}`: MIN is above MAX"));
+                }
+                Ok(Self::Range(min, max))
+            }
+            None => number(value).map(Self::Fixed),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for WorkerCount {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Count {
+            Number(usize),
+            String(String),
+            Range { min: usize, max: usize },
+        }
+        match Count::deserialize(deserializer)? {
+            Count::Number(n) => format!("{n}").parse(),
+            Count::String(value) => value.parse(),
+            Count::Range { min, max } => format!("{min}..{max}").parse(),
+        }
+        .map_err(de::Error::custom)
+    }
+}
+
 /// A string or a number in the configuration file: `30s` or `30`.
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -117,6 +166,15 @@ mod tests {
         assert_eq!(parse_duration("1h"), Ok(Duration::from_secs(3600)));
         assert!(parse_duration("2d").is_err());
         assert!(parse_duration("s").is_err());
+    }
+
+    #[test]
+    fn worker_counts() {
+        assert_eq!("16".parse(), Ok(WorkerCount::Fixed(16)));
+        assert_eq!("4..32".parse(), Ok(WorkerCount::Range(4, 32)));
+        assert!("0".parse::<WorkerCount>().is_err());
+        assert!("8..4".parse::<WorkerCount>().is_err());
+        assert!("a..4".parse::<WorkerCount>().is_err());
     }
 
     #[test]
