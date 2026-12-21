@@ -23,11 +23,15 @@ pub struct StaticFiles {
 }
 
 impl StaticFiles {
-    pub fn new(root: &Path) -> Self {
-        Self {
-            // A directory without an index script is a 404, not its `index.html`.
-            dir: ServeDir::new(root).append_index_html_on_directories(false),
+    /// With `precompressed`, a `.br` or `.gz` file next to the one asked for goes instead, as the
+    /// client accepts it.
+    pub fn new(root: &Path, precompressed: bool) -> Self {
+        // A directory without an index script is a 404, not its `index.html`.
+        let mut dir = ServeDir::new(root).append_index_html_on_directories(false);
+        if precompressed {
+            dir = dir.precompressed_br().precompressed_gzip();
         }
+        Self { dir }
     }
 }
 

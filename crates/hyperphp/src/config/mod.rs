@@ -169,6 +169,12 @@ pub struct Config {
     #[arg(skip)]
     pub trusted_proxies: Option<crate::proxy::TrustedProxiesConfig>,
 
+    /// Compress the responses with brotli or gzip, as the client accepts them, when their type is
+    /// worth it (text, JSON, JavaScript, SVG...). A static file with a `.br` or `.gz` next to it
+    /// goes as that file.
+    #[arg(long)]
+    pub compress: bool,
+
     /// Log each request to `stdout`, `stderr` or a file, in the combined log format.
     #[arg(long, value_name = "OUTPUT")]
     pub access_log: Option<String>,
@@ -291,6 +297,7 @@ impl Config {
         take!(body_buffer_size, file.http.body_buffer_size);
         take!(header_read_timeout, file.http.header_read_timeout);
         self.trusted_proxies = file.http.trusted_proxies;
+        self.compress |= file.http.compress.unwrap_or(false);
         self.access_log_config = file.access_log.map(|mut log| {
             log.path = log.path.map(path);
             log

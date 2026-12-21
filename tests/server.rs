@@ -493,6 +493,88 @@ fn responses() {
     }
 }
 
+fn gunzip(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    flate2::read::GzDecoder::new(bytes).read_to_string(&mut out).unwrap();
+    out
+}
+
+#[test]
+fn compression() {
+    let root = std::env::temp_dir().join(format!("hyperphp-compress-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/root");
+    for script in ["large.php", "stream.php"] {
+        std::fs::copy(fixtures.join(script), root.join(script)).unwrap();
+    }
+    let text = "hello ".repeat(100);
+    std::fs::write(root.join("page.txt"), &text).unwrap();
+    std::fs::write(root.join("image.png"), &text).unwrap();
+    std::fs::write(root.join("pre.txt"), &text).unwrap();
+    let mut precompressed = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    precompressed.write_all(b"precompressed").unwrap();
+    std::fs::write(root.join("pre.txt.gz"), precompressed.finish().unwrap()).unwrap();
+
+    for mode in modes() {
+        let server = Server::start_in(&root, mode, &["--workers", "1", "--compress"]);
+        let get = |path: &str, encoding: &str| {
+            client()
+                .get(server.url(path))
+                .header("Accept-Encoding", encoding)
+                .send()
+                .unwrap()
+        };
+
+        for size in [1_000, 100_000] {
+            let response = get(&format!("/large.php?size={size}"), "gzip, deflate");
+            assert_eq!(response.headers()["content-encoding"], "gzip", "{mode}");
+            assert_eq!(response.headers()["vary"], "accept-encoding", "{mode}");
+            assert!(!response.headers().contains_key("content-length"), "{mode}");
+            assert_eq!(gunzip(&response.bytes().unwrap()), "a".repeat(size), "{mode}");
+        }
+        let response = get("/large.php?size=1000", "gzip, br");
+        assert_eq!(response.headers()["content-encoding"], "br", "{mode}: brotli first");
+        let response = get("/large.php?size=1000", "identity");
+        assert!(!response.headers().contains_key("content-encoding"), "{mode}");
+        assert_eq!(response.headers()["content-length"], "1000", "{mode}");
+        let response = get("/large.php?size=10", "gzip");
+        assert!(
+            !response.headers().contains_key("content-encoding"),
+            "{mode}: too small"
+        );
+
+        // Static files: compressed when their type is worth it, or their precompressed file.
+        let response = get("/page.txt", "gzip");
+        assert_eq!(response.headers()["content-encoding"], "gzip", "{mode}");
+        assert_eq!(gunzip(&response.bytes().unwrap()), text, "{mode}");
+        let response = get("/image.png", "gzip");
+        assert!(!response.headers().contains_key("content-encoding"), "{mode}");
+        let response = get("/pre.txt", "gzip");
+        assert_eq!(response.headers()["content-encoding"], "gzip", "{mode}");
+        assert_eq!(gunzip(&response.bytes().unwrap()), "precompressed", "{mode}");
+        assert_eq!(get("/pre.txt", "").text().unwrap(), text, "{mode}");
+
+        // What PHP flushes reaches the client before the script ends, compressed.
+        let start = Instant::now();
+        let response = get("/stream.php?sleep=1000000", "gzip");
+        assert_eq!(response.headers()["content-encoding"], "gzip", "{mode}");
+        let mut reader = BufReader::new(flate2::read::GzDecoder::new(response));
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line, "first\n", "{mode}");
+        assert!(
+            start.elapsed() < Duration::from_millis(800),
+            "{mode}: {:?}",
+            start.elapsed()
+        );
+        let mut rest = String::new();
+        reader.read_to_string(&mut rest).unwrap();
+        assert_eq!(rest, "second\n", "{mode}");
+    }
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn each_request_starts_from_a_clean_engine() {
     for mode in modes() {

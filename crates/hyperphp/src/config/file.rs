@@ -102,6 +102,7 @@ pub struct Http {
     #[serde(deserialize_with = "units::duration")]
     pub header_read_timeout: Option<Duration>,
     pub trusted_proxies: Option<crate::proxy::TrustedProxiesConfig>,
+    pub compress: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]

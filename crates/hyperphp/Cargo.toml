@@ -18,8 +18,10 @@ static-php = ["hyperphp-sapi/static-php", "dep:ext-php-rs-build"]
 [dependencies]
 hyperphp-sapi.workspace = true
 hyperphp-tower = { workspace = true, features = ["metrics", "otel"] }
+brotli = "9.1"
 bytes.workspace = true
 clap.workspace = true
+flate2 = "1.1"
 flume.workspace = true
 http.workspace = true
 http-body.workspace = true
@@ -27,6 +29,7 @@ http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 libc.workspace = true
+mime = "0.3"
 nix = { workspace = true, features = ["hostname"] }
 percent-encoding.workspace = true
 prometheus-client.workspace = true
@@ -38,7 +41,7 @@ socket2.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tower.workspace = true
-tower-http.workspace = true
+tower-http = { workspace = true, features = ["fs"] }
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["json"] }
 toml = "1.0"
@@ -48,6 +51,7 @@ trusted-proxies = "0.3"
 ext-php-rs-build = { workspace = true, optional = true }
 
 [dev-dependencies]
+flate2 = "1.1"
 md5 = "0.8"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "http2", "json", "form", "multipart"] }
 

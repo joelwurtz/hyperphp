@@ -1,5 +1,5 @@
 //! What the server does around the application, for each request on an HTTP thread: the client
-//! behind a trusted proxy, the access log.
+//! behind a trusted proxy, the access log, the compression.
 
 use std::convert::Infallible;
 
@@ -10,6 +10,7 @@ use tower::ServiceExt;
 
 use crate::{
     access_log::AccessLog,
+    compress::{self, Encoding},
     proxy::TrustedProxies,
     server::{App, ConnInfo},
 };
@@ -19,6 +20,7 @@ use crate::{
 pub struct HttpOptions {
     pub trusted_proxies: Option<TrustedProxies>,
     pub access_log: Option<AccessLog>,
+    pub compress: bool,
 }
 
 /// Serves `request`, from the connection `info`, with `app`.
@@ -37,8 +39,16 @@ pub async fn call(
         .as_ref()
         .map(|log| log.start_request(&request, info.client()));
     request.extensions_mut().insert(info);
+    let encoding = match options.compress {
+        true => Encoding::accepted(request.method(), request.headers()),
+        false => Encoding::Identity,
+    };
 
-    let response = app.oneshot(request).await?;
+    let mut response = app.oneshot(request).await?;
+
+    if options.compress {
+        response = compress::encode(response, encoding);
+    }
 
     Ok(match log {
         Some(log) => log.respond(response),

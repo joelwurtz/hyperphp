@@ -138,6 +138,14 @@ while (hyperphp_handle_request($handler)) {
   existing files are served as static files. Everything else goes to `--fallback` (`index.php`,
   empty for a 404).
 - Static files are served by tower-http's `ServeDir`: `Last-Modified`, ranges, `HEAD`.
+- `--compress` (`http.compress: true`) compresses the responses, of PHP and static files, with
+  brotli (quality 4) or gzip as the client prefers them in `Accept-Encoding`, brotli first at an
+  equal quality. Only the types worth it: text, JSON, XML, JavaScript, SVG, wasm, fonts other than
+  woff; not the images, media or archives, nor `text/event-stream`, a body below 64 bytes, a 206,
+  a 304, a response already encoded or with `Cache-Control: no-transform`. What PHP flushes is
+  flushed compressed. A compressed response has `Vary: accept-encoding`, no `Content-Length` and no
+  `Accept-Ranges`, and a weak `ETag`. A static file with a `.br` or `.gz` next to it goes as that
+  file, compressed once ahead.
 - Behind a trusted proxy (`--trusted-proxy 10.0.0.0/8`, or `http.trusted_proxies`),
   `REMOTE_ADDR` is the client the proxy gives in `Forwarded` or `X-Forwarded-For` (the first
   address that is not a trusted proxy), without `REMOTE_PORT`, and `HTTPS`, `REQUEST_SCHEME` and
@@ -153,7 +161,7 @@ while (hyperphp_handle_request($handler)) {
 hyperphp [ROOT] [--config FILE | --no-config] [--listen ADDR]... [--mode auto|threads|process]
          [--workers N] [--io-threads N] [--max-requests N] [--queue-size N] [--queue-timeout 30s]
          [--body-buffer-size 1M] [--header-read-timeout 10s] [--trusted-proxy NETWORK]...
-         [--access-log OUTPUT] [--fallback index.php]
+         [--access-log OUTPUT] [--compress] [--fallback index.php]
          [--index index.php] [--worker script.php] [-c php.ini | -n] [-d name=value]...
          [--metrics-listen ADDR]
          [--trace [--trace-function NAME]... [--no-default-trace-functions]
@@ -207,6 +215,7 @@ http:
   threads: 8                     # --io-threads
   body_buffer_size: 1M
   header_read_timeout: 10s
+  compress: true                 # --compress
   trusted_proxies:               # --trusted-proxy
     ips: [10.0.0.0/8]            # the loopback and private networks when empty
     forwarded: true              # the defaults

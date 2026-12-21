@@ -1,4 +1,5 @@
 mod access_log;
+mod compress;
 mod config;
 mod files;
 mod listener;
@@ -213,7 +214,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
-    let app = php.layer(StaticFiles::new(&root));
+    let app = php.layer(StaticFiles::new(&root, config.compress));
 
     let http = match http_options(&config) {
         Ok(http) => http,
@@ -348,6 +349,7 @@ fn http_options(config: &Config) -> Result<pipeline::HttpOptions, String> {
             .as_ref()
             .map(access_log::AccessLog::start)
             .transpose()?,
+        compress: config.compress,
     })
 }
 
