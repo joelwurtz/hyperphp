@@ -393,6 +393,18 @@ pub fn encode_zygote_config(config: &ZygoteConfig) -> Vec<u8> {
     }
     e.u8(u8::from(config.engine.profile));
     e.u8(u8::from(config.engine.routes));
+    match &config.engine.slowlog {
+        Some(slowlog) => {
+            e.u8(1);
+            e.0.extend_from_slice(
+                &u64::try_from(slowlog.timeout.as_micros())
+                    .unwrap_or(u64::MAX)
+                    .to_le_bytes(),
+            );
+            e.u32(slowlog.max_frames as u32);
+        }
+        None => e.u8(0),
+    }
     match &config.options.script {
         Some(script) => {
             e.u8(1);
@@ -432,6 +444,13 @@ pub fn decode_zygote_config(data: &[u8]) -> io::Result<ZygoteConfig> {
     };
     let profile = d.u8()? != 0;
     let routes = d.u8()? != 0;
+    let slowlog = match d.u8()? {
+        0 => None,
+        _ => Some(hyperphp_sapi::slowlog::SlowlogConfig {
+            timeout: std::time::Duration::from_micros(u64::from_le_bytes(d.array()?)),
+            max_frames: d.u32()? as usize,
+        }),
+    };
     let script = match d.u8()? {
         0 => None,
         _ => {
@@ -458,6 +477,7 @@ pub fn decode_zygote_config(data: &[u8]) -> io::Result<ZygoteConfig> {
             trace,
             profile,
             routes,
+            slowlog,
         },
         options: WorkerOptions { script, max_memory },
         max_requests,

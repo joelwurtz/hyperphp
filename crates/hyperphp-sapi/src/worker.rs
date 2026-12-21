@@ -139,6 +139,7 @@ pub fn work(jobs: &Arc<dyn JobSource>, options: &WorkerOptions) {
     }
     #[cfg(feature = "otel")]
     crate::profile::thread_end();
+    crate::slowlog::thread_end();
 }
 
 /// Makes `context` the request of this thread, for the next SAPI activation: the `served`-th
@@ -150,6 +151,7 @@ pub fn work(jobs: &Arc<dyn JobSource>, options: &WorkerOptions) {
 /// SAPI was deactivated.
 unsafe fn install(context: &mut Context, served: u64) {
     trace::start(&context.info, served);
+    crate::slowlog::request(served > 0);
     if context.info.queued_at != 0 {
         let waited = monotonic_ns().saturating_sub(context.info.queued_at);
         context.writer.set_queue_time(Duration::from_nanos(waited));
@@ -182,6 +184,7 @@ unsafe fn install(context: &mut Context, served: u64) {
 }
 
 fn uninstall() {
+    crate::slowlog::request(false);
     // SAFETY: the request ended, PHP does not use these pointers any more.
     unsafe {
         let globals = &mut *ext_php_rs_sapi_globals();
@@ -480,6 +483,7 @@ unsafe fn end_request(state: &mut WorkerState) {
     });
     crate::log::flush();
     trace::finish();
+    crate::slowlog::request(false);
     state.active = false;
 }
 

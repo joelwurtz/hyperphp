@@ -48,6 +48,8 @@ pub struct EngineConfig {
     /// (`otel` feature, ignored without): for metrics by route. PHP then runs with an observer, of
     /// `HttpKernel::handle` only.
     pub routes: bool,
+    /// Log the stack of the requests that run longer than a timeout.
+    pub slowlog: Option<crate::slowlog::SlowlogConfig>,
 }
 
 /// What the workers record in the trace of a request.
@@ -178,6 +180,9 @@ impl Engine {
         #[cfg(feature = "otel")]
         if config.profile {
             crate::profile::install();
+        }
+        if let Some(slowlog) = config.slowlog {
+            crate::slowlog::install(slowlog);
         }
 
         Ok(Self { module, ini_entries })

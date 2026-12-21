@@ -1004,6 +1004,62 @@ fn max_memory_replaces_the_workers() {
 }
 
 #[test]
+fn slowlog_logs_the_stack_of_slow_requests() {
+    for mode in modes() {
+        let server = Server::start(mode, &["--workers", "1", "--slowlog", "300ms"]);
+
+        assert_eq!(server.get("/slow.php?s=0.05").text().unwrap(), "done");
+        assert_eq!(server.get("/slow.php?s=1").text().unwrap(), "done");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !server.log().contains("still running") && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let log = server.log();
+        assert_eq!(
+            log.matches("still running").count(),
+            1,
+            "{mode}: once, for the slow one\n{log}"
+        );
+        assert!(log.contains("hyperphp::slowlog"), "{mode}: {log}");
+        assert!(
+            log.contains("GET /slow.php?s=1 still running after 300ms"),
+            "{mode}: {log}"
+        );
+        // From the frame running, `microtime()` or `spin()`, with the line of each call.
+        assert!(
+            log.contains(" spin() ") && log.contains("slow.php:6\n"),
+            "{mode}: {log}"
+        );
+        assert!(
+            log.contains(" Report::build() ") && log.contains("slow.php:14\n"),
+            "{mode}: {log}"
+        );
+        assert!(
+            log.contains(" {main} ") && log.contains("slow.php:20\n"),
+            "{mode}: {log}"
+        );
+        drop(server);
+
+        // In worker mode, from the handler. A call that waits logs once it returns.
+        let mut args = worker_args("1");
+        args.extend(["--slowlog", "200ms"]);
+        let server = Server::start(mode, &args);
+        server.get("/sleep.php?us=500000");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !server.log().contains("still running") && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let log = server.log();
+        assert!(
+            log.contains("GET /sleep.php?us=500000 still running after 200ms"),
+            "{mode}: {log}"
+        );
+        assert!(log.contains("hyperphp_handle_request()"), "{mode}: {log}");
+    }
+}
+
+#[test]
 fn prometheus_metrics() {
     for mode in modes() {
         let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();

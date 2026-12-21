@@ -85,6 +85,15 @@ pub struct Workers {
     pub count: Option<usize>,
     pub max_requests: Option<u64>,
     pub max_memory: Option<ByteSize>,
+    pub slowlog: Option<Slowlog>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Slowlog {
+    #[serde(deserialize_with = "units::duration")]
+    pub timeout: Option<Duration>,
+    pub max_frames: Option<usize>,
 }
 
 #[derive(Debug, Default, Deserialize)]

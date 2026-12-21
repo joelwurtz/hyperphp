@@ -312,6 +312,12 @@ fn start_pool(config: &Config, root: &std::path::Path, mode: PoolMode) -> Result
         .attached_threads(config.io_threads())
         .queue_size(config.queue_size)
         .max_requests(config.max_requests);
+    if let Some(timeout) = config.slowlog {
+        pool = pool.slowlog(hyperphp_tower::SlowlogConfig {
+            timeout,
+            max_frames: config.slowlog_max_frames,
+        });
+    }
     if let Some(max_memory) = config.max_memory {
         pool = pool.max_memory(max_memory.0);
     }

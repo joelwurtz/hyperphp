@@ -135,6 +135,13 @@ impl PoolBuilder {
         self
     }
 
+    /// Logs the stack of the requests still running after `config.timeout`, once per request, at
+    /// the level `warn` with the target `hyperphp::slowlog`.
+    pub fn slowlog(mut self, config: hyperphp_sapi::slowlog::SlowlogConfig) -> Self {
+        self.engine.slowlog = Some(config);
+        self
+    }
+
     /// A worker above `bytes` of memory after a request is replaced: a worker process when its
     /// private memory (resident, without the shared pages, Linux only) is above, and in worker
     /// mode the worker script, started again, when the memory PHP uses (`memory_get_usage()`) is.

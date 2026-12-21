@@ -67,6 +67,15 @@ pub struct Config {
     #[arg(long, value_name = "SIZE")]
     pub max_memory: Option<ByteSize>,
 
+    /// Log the stack of the PHP requests still running after this time, as the slow log of php-fpm,
+    /// once per request.
+    #[arg(long, value_parser = parse_duration, value_name = "DURATION")]
+    pub slowlog: Option<Duration>,
+
+    /// The frames of the stacks of the slow log, from the one running.
+    #[arg(long, default_value_t = 50)]
+    pub slowlog_max_frames: usize,
+
     /// Requests waiting for a PHP worker. Above, requests wait for a slot in the queue.
     #[arg(long, default_value_t = 1024)]
     pub queue_size: usize,
@@ -318,6 +327,10 @@ impl Config {
         take!(workers, file.workers.count.map(Some));
         take!(max_requests, file.workers.max_requests);
         take!(max_memory, file.workers.max_memory.map(Some));
+        if let Some(slowlog) = file.workers.slowlog {
+            take!(slowlog, slowlog.timeout.map(Some));
+            take!(slowlog_max_frames, slowlog.max_frames);
+        }
         take!(queue_size, file.queue.size);
         take!(queue_timeout, file.queue.timeout);
         take!(io_threads, file.http.threads.map(Some));

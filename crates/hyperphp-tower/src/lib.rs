@@ -29,7 +29,7 @@ mod script;
 pub use body::PhpBody;
 #[cfg(feature = "process")]
 pub use hyperphp_process::run_zygote_if_needed;
-pub use hyperphp_sapi::{signals::block_php_timers, worker::PoolStats};
+pub use hyperphp_sapi::{signals::block_php_timers, slowlog::SlowlogConfig, worker::PoolStats};
 pub use layer::{BoxError, PhpLayer, PhpService, ResponseBody};
 pub use pool::{Mode, Pool, PoolBuilder, PoolError};
 pub use request::{PhpRoute, QueueTime};

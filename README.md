@@ -173,7 +173,7 @@ while (hyperphp_handle_request($handler)) {
 ```
 hyperphp [ROOT] [--config FILE | --no-config] [--listen ADDR]... [--mode auto|threads|process]
          [--workers N] [--io-threads N] [--max-requests N] [--max-memory SIZE] [--queue-size N]
-         [--queue-timeout 30s]
+         [--queue-timeout 30s] [--slowlog DURATION [--slowlog-max-frames 50]]
          [--body-buffer-size 1M] [--header-read-timeout 10s] [--trusted-proxy NETWORK]...
          [--access-log OUTPUT] [--compress] [--sendfile [--sendfile-root DIR]...]
          [--fallback index.php]
@@ -222,6 +222,9 @@ workers:
   count: 16                      # --workers
   max_requests: 1000
   max_memory: 256M               # --max-memory
+  slowlog:
+    timeout: 2s                  # --slowlog
+    max_frames: 50
 
 queue:
   size: 1024
@@ -424,6 +427,35 @@ the server. A record belongs to its request: with `--trace`, it has the trace an
 the request. Its level comes from the line when it has one: Monolog's `app.ERROR:` or JSON
 `"level_name"`, Symfony's `[error]`; a line without one is `INFO`, a PHP error `ERROR`, a warning
 `WARN`.
+
+## Slow log
+
+`--slowlog 2s` logs the stack of a PHP request still running after 2 s, once per request, as the
+slow log of php-fpm, at the level `warn` with the target `hyperphp::slowlog`:
+
+```
+WARN hyperphp::slowlog: GET /report?id=4 still running after 2s:
+#0 PDOStatement::execute()
+#1 App\Repository\ReportRepository::find() /app/src/Repository/ReportRepository.php:42
+#2 App\Controller\ReportController::show() /app/src/Controller/ReportController.php:18
+...
+#9 {main} /app/public/index.php:20
+```
+
+- A thread of each process watches the requests; past the timeout, it sets the interrupt flag of
+  PHP (`EG(vm_interrupt)`), as `max_execution_time` does, and PHP logs its own stack at its next
+  instruction: no `ptrace`, nothing stops. A call that waits (a query, `sleep()`) logs once it
+  returns, its stack still the one of the request.
+- With `--trace` and `--export-logs`, the record has the trace of its request.
+- `--slowlog-max-frames` (50) bounds the stack, from the frame running. `RUST_LOG` filters it as
+  the other logs (`hyperphp::slowlog=off`).
+
+```yaml
+workers:
+  slowlog:
+    timeout: 2s                  # --slowlog
+    max_frames: 50               # --slowlog-max-frames
+```
 
 ## Profiles
 

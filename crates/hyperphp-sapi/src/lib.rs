@@ -33,6 +33,7 @@ pub mod profile;
 pub mod request;
 mod sapi;
 pub mod signals;
+pub mod slowlog;
 #[cfg(feature = "otel")]
 mod trace;
 #[cfg(not(feature = "otel"))]
