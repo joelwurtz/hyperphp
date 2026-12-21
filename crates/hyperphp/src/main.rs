@@ -7,6 +7,7 @@ mod metrics;
 mod pipeline;
 mod proxy;
 mod resolve;
+mod sendfile;
 mod server;
 mod signals;
 
@@ -221,7 +222,7 @@ fn main() -> ExitCode {
     }
     let app = php.layer(StaticFiles::new(&root, config.compress));
 
-    let http = match http_options(&config) {
+    let http = match http_options(&config, &root) {
         Ok(http) => http,
         Err(err) => {
             tracing::error!("{err}");
@@ -346,7 +347,7 @@ fn start_pool(config: &Config, root: &std::path::Path, mode: PoolMode) -> Result
     pool.start(mode)
 }
 
-fn http_options(config: &Config) -> Result<pipeline::HttpOptions, String> {
+fn http_options(config: &Config, root: &std::path::Path) -> Result<pipeline::HttpOptions, String> {
     Ok(pipeline::HttpOptions {
         trusted_proxies: config
             .trusted_proxies
@@ -359,6 +360,11 @@ fn http_options(config: &Config) -> Result<pipeline::HttpOptions, String> {
             .map(access_log::AccessLog::start)
             .transpose()?,
         compress: config.compress,
+        sendfile: config
+            .sendfile_config
+            .as_ref()
+            .map(|sendfile| sendfile::Sendfile::new(sendfile, root))
+            .transpose()?,
     })
 }
 

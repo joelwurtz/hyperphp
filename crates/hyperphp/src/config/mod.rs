@@ -181,6 +181,20 @@ pub struct Config {
     #[arg(long)]
     pub compress: bool,
 
+    /// Send the file a PHP response names in `X-Sendfile`, from a directory of `--sendfile-root`
+    /// (the document root by default). PHP gets `X-Sendfile-Type: X-Sendfile`, as Symfony's
+    /// `BinaryFileResponse` reads it.
+    #[arg(long)]
+    pub sendfile: bool,
+
+    /// A directory the files of `X-Sendfile` may come from. Repeatable.
+    #[arg(long, value_name = "DIRECTORY")]
+    pub sendfile_root: Vec<PathBuf>,
+
+    /// `X-Sendfile`, from `--sendfile` or the configuration file.
+    #[arg(skip)]
+    pub sendfile_config: Option<crate::sendfile::SendfileConfig>,
+
     /// Log each request to `stdout`, `stderr` or a file, in the combined log format.
     #[arg(long, value_name = "OUTPUT")]
     pub access_log: Option<String>,
@@ -239,6 +253,12 @@ impl Config {
 
     /// What the options set over the sections of the file.
     fn options(&mut self) {
+        if self.sendfile || !self.sendfile_root.is_empty() {
+            let sendfile = self.sendfile_config.get_or_insert_default();
+            if !self.sendfile_root.is_empty() {
+                sendfile.roots = self.sendfile_root.clone();
+            }
+        }
         if let Some(output) = &self.access_log {
             self.access_log_config = Some(crate::access_log::AccessLogConfig::from_option(output));
         }
@@ -305,6 +325,10 @@ impl Config {
         take!(header_read_timeout, file.http.header_read_timeout);
         self.trusted_proxies = file.http.trusted_proxies;
         self.compress |= file.http.compress.unwrap_or(false);
+        self.sendfile_config = file.http.sendfile.map(|mut sendfile| {
+            sendfile.roots = sendfile.roots.into_iter().map(path).collect();
+            sendfile
+        });
         self.access_log_config = file.access_log.map(|mut log| {
             log.path = log.path.map(path);
             log

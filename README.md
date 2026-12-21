@@ -149,6 +149,16 @@ while (hyperphp_handle_request($handler)) {
   flushed compressed. A compressed response has `Vary: accept-encoding`, no `Content-Length` and no
   `Accept-Ranges`, and a weak `ETag`. A static file with a `.br` or `.gz` next to it goes as that
   file, compressed once ahead.
+- `--sendfile` (`http.sendfile`) sends the file a PHP response names in `X-Sendfile`, from the HTTP
+  thread: the PHP worker is free as soon as it answered. PHP gets `X-Sendfile-Type: X-Sendfile`
+  (`$_SERVER['HTTP_X_SENDFILE_TYPE']`), so Symfony's `BinaryFileResponse` (and Laravel's
+  `download()`) answer with the path instead of the content once
+  `BinaryFileResponse::trustXSendfileTypeHeader()` is called. The response keeps the headers of
+  PHP (its `Content-Type`, `Content-Disposition`, cookies), with the length and the date of the
+  file, and the ranges and conditional requests of the client. The path is absolute, or relative
+  to the document root, and must be inside one of `--sendfile-root` (the document root by
+  default): 403 otherwise, 404 for a file that does not exist. `header: X-Accel-Redirect` uses the
+  header of nginx instead.
 - Behind a trusted proxy (`--trusted-proxy 10.0.0.0/8`, or `http.trusted_proxies`),
   `REMOTE_ADDR` is the client the proxy gives in `Forwarded` or `X-Forwarded-For` (the first
   address that is not a trusted proxy), without `REMOTE_PORT`, and `HTTPS`, `REQUEST_SCHEME` and
@@ -165,7 +175,8 @@ hyperphp [ROOT] [--config FILE | --no-config] [--listen ADDR]... [--mode auto|th
          [--workers N] [--io-threads N] [--max-requests N] [--max-memory SIZE] [--queue-size N]
          [--queue-timeout 30s]
          [--body-buffer-size 1M] [--header-read-timeout 10s] [--trusted-proxy NETWORK]...
-         [--access-log OUTPUT] [--compress] [--fallback index.php]
+         [--access-log OUTPUT] [--compress] [--sendfile [--sendfile-root DIR]...]
+         [--fallback index.php]
          [--index index.php] [--worker script.php] [-c php.ini | -n] [-d name=value]...
          [--metrics-listen ADDR]
          [--trace [--trace-function NAME]... [--no-default-trace-functions]
@@ -221,6 +232,9 @@ http:
   body_buffer_size: 1M
   header_read_timeout: 10s
   compress: true                 # --compress
+  sendfile:                      # --sendfile
+    header: X-Sendfile           # or X-Accel-Redirect
+    roots: [/var/private]        # --sendfile-root; the document root when empty
   trusted_proxies:               # --trusted-proxy
     ips: [10.0.0.0/8]            # the loopback and private networks when empty
     forwarded: true              # the defaults

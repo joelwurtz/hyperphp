@@ -1,5 +1,5 @@
 //! What the server does around the application, for each request on an HTTP thread: the client
-//! behind a trusted proxy, the access log, the compression.
+//! behind a trusted proxy, the access log, `X-Sendfile`, the compression.
 
 use std::convert::Infallible;
 
@@ -12,6 +12,7 @@ use crate::{
     access_log::AccessLog,
     compress::{self, Encoding},
     proxy::TrustedProxies,
+    sendfile::Sendfile,
     server::{App, ConnInfo},
 };
 
@@ -21,6 +22,7 @@ pub struct HttpOptions {
     pub trusted_proxies: Option<TrustedProxies>,
     pub access_log: Option<AccessLog>,
     pub compress: bool,
+    pub sendfile: Option<Sendfile>,
 }
 
 /// Serves `request`, from the connection `info`, with `app`.
@@ -44,7 +46,13 @@ pub async fn call(
         false => Encoding::Identity,
     };
 
+    let file = options.sendfile.as_ref().map(|sendfile| sendfile.prepare(&mut request));
+
     let mut response = app.oneshot(request).await?;
+
+    if let (Some(sendfile), Some(file)) = (&options.sendfile, file) {
+        response = sendfile.respond(response, file).await;
+    }
 
     if options.compress {
         response = compress::encode(response, encoding);

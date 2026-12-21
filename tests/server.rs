@@ -576,6 +576,60 @@ fn compression() {
 }
 
 #[test]
+fn sendfile() {
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    let outside = fixtures.join("php.ini");
+    let expected = std::fs::read_to_string(fixtures.join("root/static.txt")).unwrap();
+
+    for mode in modes() {
+        let server = Server::start(mode, &["--workers", "1", "--sendfile"]);
+
+        let response = server.get("/sendfile.php?path=static.txt");
+        assert_eq!(response.status(), 200, "{mode}");
+        assert_eq!(response.headers()["content-type"], "application/octet-stream", "{mode}");
+        assert_eq!(
+            response.headers()["content-disposition"],
+            r#"attachment; filename="file.txt""#,
+            "{mode}"
+        );
+        assert_eq!(response.headers().get_all("set-cookie").iter().count(), 2, "{mode}");
+        assert!(!response.headers().contains_key("x-sendfile"), "{mode}");
+        assert!(response.headers().contains_key("last-modified"), "{mode}");
+        assert_eq!(response.text().unwrap(), expected, "{mode}");
+
+        let absolute = fixtures.join("root/static.txt").canonicalize().unwrap();
+        let range = client()
+            .get(server.url(&format!("/sendfile.php?path={}", absolute.display())))
+            .header("Range", "bytes=0-3")
+            .send()
+            .unwrap();
+        assert_eq!(range.status(), 206, "{mode}");
+        assert_eq!(range.text().unwrap(), &expected[..4], "{mode}");
+
+        let response = server.get(&format!("/sendfile.php?path={}", outside.display()));
+        assert_eq!(response.status(), 403, "{mode}: outside of the roots");
+        assert_eq!(server.get("/sendfile.php?path=missing.txt").status(), 404, "{mode}");
+        drop(server);
+
+        // Another root.
+        let root = fixtures.to_str().unwrap();
+        let server = Server::start(mode, &["--workers", "1", "--sendfile-root", root]);
+        let response = server.get(&format!("/sendfile.php?path={}", outside.display()));
+        assert_eq!(response.status(), 200, "{mode}");
+        assert_eq!(response.text().unwrap(), std::fs::read_to_string(&outside).unwrap());
+        drop(server);
+
+        // Without it, PHP answers.
+        let server = Server::start(mode, &["--workers", "1"]);
+        assert_eq!(
+            server.get("/sendfile.php?path=static.txt").text().unwrap(),
+            "php",
+            "{mode}"
+        );
+    }
+}
+
+#[test]
 fn each_request_starts_from_a_clean_engine() {
     for mode in modes() {
         let server = Server::start(mode, &["--workers", "1"]);

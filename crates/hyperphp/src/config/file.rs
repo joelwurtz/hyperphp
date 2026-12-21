@@ -104,6 +104,7 @@ pub struct Http {
     pub header_read_timeout: Option<Duration>,
     pub trusted_proxies: Option<crate::proxy::TrustedProxiesConfig>,
     pub compress: Option<bool>,
+    pub sendfile: Option<crate::sendfile::SendfileConfig>,
 }
 
 #[derive(Debug, Deserialize)]
