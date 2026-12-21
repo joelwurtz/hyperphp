@@ -1,3 +1,4 @@
+mod access_log;
 mod config;
 mod files;
 mod listener;
@@ -341,6 +342,11 @@ fn http_options(config: &Config) -> Result<pipeline::HttpOptions, String> {
             .trusted_proxies
             .as_ref()
             .map(proxy::TrustedProxies::new)
+            .transpose()?,
+        access_log: config
+            .access_log_config
+            .as_ref()
+            .map(access_log::AccessLog::start)
             .transpose()?,
     })
 }

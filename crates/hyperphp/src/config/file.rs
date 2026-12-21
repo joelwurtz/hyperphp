@@ -29,6 +29,7 @@ pub struct FileConfig {
     pub queue: Queue,
     pub http: Http,
     pub metrics: Option<Metrics>,
+    pub access_log: Option<crate::access_log::AccessLogConfig>,
     pub telemetry: Telemetry,
     pub log: Vec<LogOutput>,
     #[serde(deserialize_with = "units::duration")]

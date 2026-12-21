@@ -1,5 +1,5 @@
 //! What the server does around the application, for each request on an HTTP thread: the client
-//! behind a trusted proxy.
+//! behind a trusted proxy, the access log.
 
 use std::convert::Infallible;
 
@@ -9,6 +9,7 @@ use hyperphp_tower::ResponseBody;
 use tower::ServiceExt;
 
 use crate::{
+    access_log::AccessLog,
     proxy::TrustedProxies,
     server::{App, ConnInfo},
 };
@@ -17,6 +18,7 @@ use crate::{
 #[derive(Default)]
 pub struct HttpOptions {
     pub trusted_proxies: Option<TrustedProxies>,
+    pub access_log: Option<AccessLog>,
 }
 
 /// Serves `request`, from the connection `info`, with `app`.
@@ -30,7 +32,16 @@ pub async fn call(
     if let (Some(proxies), Some(peer)) = (&options.trusted_proxies, info.peer) {
         info.forwarded = proxies.forwarded(peer.ip(), &request);
     }
+    let log = options
+        .access_log
+        .as_ref()
+        .map(|log| log.start_request(&request, info.client()));
     request.extensions_mut().insert(info);
 
-    app.oneshot(request).await
+    let response = app.oneshot(request).await?;
+
+    Ok(match log {
+        Some(log) => log.respond(response),
+        None => response,
+    })
 }

@@ -238,6 +238,95 @@ fn trusted_proxies_give_the_client() {
     let _ = std::fs::remove_file(config);
 }
 
+/// The lines of `path` once it has `count`.
+fn wait_lines(path: &std::path::Path, count: usize) -> Vec<String> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let lines = std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        if lines.len() >= count || Instant::now() > deadline {
+            return lines;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn access_log() {
+    for mode in modes() {
+        let log = temp_file("access.log");
+        let server = Server::start(
+            mode,
+            &[
+                "--workers",
+                "1",
+                "--fallback",
+                "",
+                "--access-log",
+                log.to_str().unwrap(),
+            ],
+        );
+
+        let response = client()
+            .get(server.url("/info.php?a=1"))
+            .header("User-Agent", "test \"agent\"")
+            .header("Referer", "http://example.com/")
+            .send()
+            .unwrap();
+        let size = response.bytes().unwrap().len();
+        server.get("/static.txt");
+        server.get("/missing.txt");
+
+        let lines = wait_lines(&log, 3);
+        assert_eq!(lines.len(), 3, "{mode}: {lines:?}");
+        let expected = format!(
+            r#"127.0.0.1 - - [.. "GET /info.php?a=1 HTTP/1.1" 200 {size} "http://example.com/" "test \x22agent\x22" "#
+        );
+        let (start, end) = expected.split_once("..").unwrap();
+        assert!(lines[0].starts_with(start), "{mode}: {}", lines[0]);
+        assert!(lines[0].contains(end), "{mode}: {}", lines[0]);
+        assert!(
+            lines[1].contains(r#""GET /static.txt HTTP/1.1" 200 "#),
+            "{mode}: {}",
+            lines[1]
+        );
+        assert!(
+            lines[2].contains(r#""GET /missing.txt HTTP/1.1" 404 "#),
+            "{mode}: {}",
+            lines[2]
+        );
+        drop(server);
+
+        // JSON, and a client that goes away before its response.
+        let config = temp_file("access.yaml");
+        std::fs::write(
+            &config,
+            format!(
+                "access_log:\n  output: file\n  format: json\n  path: {}\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        let _ = std::fs::remove_file(&log);
+        let server = Server::start(mode, &["--workers", "1", "-n", "--config", config.to_str().unwrap()]);
+        let quick = Client::builder().timeout(Duration::from_millis(200)).build().unwrap();
+        assert!(quick.get(server.url("/sleep.php?us=1000000")).send().is_err());
+
+        let lines = wait_lines(&log, 1);
+        let entry: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(entry["status"], 499, "{mode}: {entry}");
+        assert_eq!(entry["path"], "/sleep.php", "{mode}");
+        assert_eq!(entry["query"], "us=1000000", "{mode}");
+        assert_eq!(entry["client"], "127.0.0.1", "{mode}");
+
+        let _ = std::fs::remove_file(log);
+        let _ = std::fs::remove_file(config);
+    }
+}
+
 fn status_line(server: &Server, path: &str) -> String {
     let mut stream = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
     write!(stream, "GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();

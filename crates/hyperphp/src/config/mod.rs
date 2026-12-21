@@ -161,9 +161,17 @@ pub struct Config {
     #[arg(long, value_name = "NETWORK")]
     pub trusted_proxy: Vec<String>,
 
+    /// The access log, from `--access-log` or the configuration file.
+    #[arg(skip)]
+    pub access_log_config: Option<crate::access_log::AccessLogConfig>,
+
     /// The trusted proxies, from `--trusted-proxy` or the configuration file.
     #[arg(skip)]
     pub trusted_proxies: Option<crate::proxy::TrustedProxiesConfig>,
+
+    /// Log each request to `stdout`, `stderr` or a file, in the combined log format.
+    #[arg(long, value_name = "OUTPUT")]
+    pub access_log: Option<String>,
 
     /// Time a connection has to send the headers of a request.
     #[arg(long, value_parser = parse_duration, default_value = "10s")]
@@ -219,6 +227,9 @@ impl Config {
 
     /// What the options set over the sections of the file.
     fn options(&mut self) {
+        if let Some(output) = &self.access_log {
+            self.access_log_config = Some(crate::access_log::AccessLogConfig::from_option(output));
+        }
         if !self.trusted_proxy.is_empty() {
             let ips = self
                 .trusted_proxy
@@ -280,6 +291,10 @@ impl Config {
         take!(body_buffer_size, file.http.body_buffer_size);
         take!(header_read_timeout, file.http.header_read_timeout);
         self.trusted_proxies = file.http.trusted_proxies;
+        self.access_log_config = file.access_log.map(|mut log| {
+            log.path = log.path.map(path);
+            log
+        });
         take!(metrics_listen, file.metrics.map(|m| Some(m.listen)));
         take!(shutdown_timeout, file.shutdown_timeout);
         self.debug |= file.debug.unwrap_or(false);

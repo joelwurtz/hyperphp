@@ -153,7 +153,7 @@ while (hyperphp_handle_request($handler)) {
 hyperphp [ROOT] [--config FILE | --no-config] [--listen ADDR]... [--mode auto|threads|process]
          [--workers N] [--io-threads N] [--max-requests N] [--queue-size N] [--queue-timeout 30s]
          [--body-buffer-size 1M] [--header-read-timeout 10s] [--trusted-proxy NETWORK]...
-         [--fallback index.php]
+         [--access-log OUTPUT] [--fallback index.php]
          [--index index.php] [--worker script.php] [-c php.ini | -n] [-d name=value]...
          [--metrics-listen ADDR]
          [--trace [--trace-function NAME]... [--no-default-trace-functions]
@@ -342,6 +342,37 @@ PHP asks once per function whether to trace it: the others cost nothing. Without
 `--export-metrics`, PHP runs without the observer. Each worker process exports its own spans,
 from a thread of its own; under a load above what the collector takes, the exporter drops spans
 and logs it (`OTEL_BSP_MAX_QUEUE_SIZE`, or sample less).
+
+## Access log
+
+`--access-log stdout` (or `stderr`, or the path of a file) logs one line per request, PHP or static
+file, in the combined log format of Apache and nginx, with the duration in seconds:
+
+```
+203.0.113.7 - - [21/Dec/2026:21:29:32 +0000] "GET /a?b=1 HTTP/1.1" 200 1234 "-" "curl/8.24.0" 0.012
+```
+
+The `access_log` section also writes JSON, and to syslog (RFC 5424, `udp://host:port` or
+`unix:///dev/log`):
+
+```yaml
+access_log:
+  output: syslog                 # stdout, stderr, file or syslog
+  format: json                   # text or json
+  address: udp://127.0.0.1:514   # syslog; unix:///dev/log by default
+  tag: my-app                    # the application of the syslog messages: hyperphp by default
+  # path: /var/log/access.log    # file
+```
+
+```json
+{"time":"2026-12-21T21:29:32.035000Z","client":"203.0.113.7","method":"GET","host":"example.com","path":"/a","query":"b=1","protocol":"HTTP/1.1","status":200,"body_size":1234,"duration":0.012,"referer":null,"user_agent":"curl/8.24.0"}
+```
+
+- The client is the one of a trusted proxy (`--trusted-proxy`).
+- A request counts once its response is sent, with the size of the body the client got. A client
+  that goes away before the response is a 499.
+- A thread of its own writes the log: an output that does not keep up drops lines (and logs
+  it), it never holds a request.
 
 ## Logs
 

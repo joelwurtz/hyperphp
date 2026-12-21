@@ -20,12 +20,14 @@ hyperphp-sapi.workspace = true
 hyperphp-tower = { workspace = true, features = ["metrics", "otel"] }
 bytes.workspace = true
 clap.workspace = true
+flume.workspace = true
 http.workspace = true
+http-body.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 libc.workspace = true
-nix.workspace = true
+nix = { workspace = true, features = ["hostname"] }
 percent-encoding.workspace = true
 prometheus-client.workspace = true
 serde = { version = "1.0", features = ["derive"] }
