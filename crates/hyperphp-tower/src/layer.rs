@@ -39,7 +39,7 @@ pub struct PhpLayer<R> {
     #[cfg(feature = "metrics")]
     metrics: Option<Arc<crate::metrics::PhpMetrics>>,
     #[cfg(feature = "otel")]
-    tracer: Option<Arc<opentelemetry::global::BoxedTracer>>,
+    tracing: Option<Arc<crate::otel::Tracing>>,
 }
 
 impl<R> Clone for PhpLayer<R> {
@@ -51,7 +51,7 @@ impl<R> Clone for PhpLayer<R> {
             #[cfg(feature = "metrics")]
             metrics: self.metrics.clone(),
             #[cfg(feature = "otel")]
-            tracer: self.tracer.clone(),
+            tracing: self.tracing.clone(),
         }
     }
 }
@@ -62,7 +62,12 @@ impl<R> PhpLayer<R> {
     pub fn new(pool: Pool, resolver: R) -> Self {
         Self {
             #[cfg(feature = "otel")]
-            tracer: pool.traced().then(|| Arc::new(crate::otel::tracer())),
+            tracing: pool.traced().then(|| {
+                let redacted = crate::otel::DEFAULT_REDACTED_QUERY_PARAMETERS
+                    .iter()
+                    .map(|&name| name.to_owned());
+                Arc::new(crate::otel::Tracing::new(redacted.collect()))
+            }),
             pool,
             resolver: Arc::new(resolver),
             options: Options {
@@ -87,6 +92,19 @@ impl<R> PhpLayer<R> {
         self
     }
 
+    /// The value of the query parameter `name` is `REDACTED` in the traces (`url.query`), as the
+    /// ones of [`DEFAULT_REDACTED_QUERY_PARAMETERS`](crate::otel::DEFAULT_REDACTED_QUERY_PARAMETERS):
+    /// for a secret in the query, as a token. The name is compared as the client sends it.
+    #[cfg(feature = "otel")]
+    pub fn redact_query_parameter(mut self, name: impl Into<String>) -> Self {
+        if let Some(tracing) = &self.tracing {
+            let mut redacted = tracing.redacted_query().to_vec();
+            redacted.push(name.into());
+            self.tracing = Some(Arc::new(crate::otel::Tracing::new(redacted)));
+        }
+        self
+    }
+
     /// Counts the PHP requests in `metrics`.
     #[cfg(feature = "metrics")]
     pub fn metrics(mut self, metrics: Arc<crate::metrics::PhpMetrics>) -> Self {
@@ -107,7 +125,7 @@ impl<S, R> Layer<S> for PhpLayer<R> {
             #[cfg(feature = "metrics")]
             metrics: self.metrics.clone(),
             #[cfg(feature = "otel")]
-            tracer: self.tracer.clone(),
+            tracing: self.tracing.clone(),
         }
     }
 }
@@ -121,7 +139,7 @@ pub struct PhpService<S, R> {
     #[cfg(feature = "metrics")]
     metrics: Option<Arc<crate::metrics::PhpMetrics>>,
     #[cfg(feature = "otel")]
-    tracer: Option<Arc<opentelemetry::global::BoxedTracer>>,
+    tracing: Option<Arc<crate::otel::Tracing>>,
 }
 
 impl<S: Clone, R> Clone for PhpService<S, R> {
@@ -134,7 +152,7 @@ impl<S: Clone, R> Clone for PhpService<S, R> {
             #[cfg(feature = "metrics")]
             metrics: self.metrics.clone(),
             #[cfg(feature = "otel")]
-            tracer: self.tracer.clone(),
+            tracing: self.tracing.clone(),
         }
     }
 }
@@ -176,9 +194,9 @@ where
         #[cfg(feature = "metrics")]
         let mut metrics = self.metrics.clone().map(crate::metrics::RequestMetrics::start);
         #[cfg(feature = "otel")]
-        let (mut span, trace) = match &self.tracer {
-            Some(tracer) => {
-                let (span, trace) = crate::otel::RequestSpan::start(tracer, &parts, &script);
+        let (mut span, trace) = match &self.tracing {
+            Some(tracing) => {
+                let (span, trace) = crate::otel::RequestSpan::start(tracing, &parts, &script);
                 (Some(span), trace)
             }
             None => (None, None),
@@ -291,7 +309,11 @@ where
         }
     };
 
-    let Some((job, response)) = request::job(parts, script, body, deadline, trace) else {
+    #[cfg(feature = "otel")]
+    let traceparent = span.map(crate::otel::RequestSpan::traceparent);
+    #[cfg(not(feature = "otel"))]
+    let traceparent = None;
+    let Some((job, response)) = request::job(parts, script, body, deadline, trace, traceparent) else {
         return request::status(StatusCode::BAD_REQUEST);
     };
 

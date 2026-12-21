@@ -104,6 +104,7 @@ thread_local! {
 /// when its trace is recorded. Ends the ones of the previous request, if any.
 pub(crate) fn start(info: &RequestInfo, served: u64) {
     finish();
+    crate::profile::request_start();
     let Some(parent) = &info.trace else {
         return;
     };
@@ -157,7 +158,23 @@ fn worker_attributes(info: &RequestInfo, served: u64) -> Vec<KeyValue> {
     if !in_process && let Some(name) = std::thread::current().name() {
         attributes.push(KeyValue::new("thread.name", name.to_owned()));
     }
+    attributes.extend(profile_attributes());
     attributes
+}
+
+/// The attributes that link a span to the samples of the profiler, as Sentry reads them: on each
+/// span, without its inheritance from the root span, which the server records.
+fn profile_attributes() -> Vec<KeyValue> {
+    let Some(profiler_id) = crate::profile::profiler_id() else {
+        return Vec::new();
+    };
+    vec![
+        KeyValue::new("sentry.profiler_id", profiler_id.to_owned()),
+        KeyValue::new(
+            "thread.id",
+            i64::try_from(crate::profile::thread_id()).unwrap_or_default(),
+        ),
+    ]
 }
 
 /// Runs `f` in a span `name` of the request of this thread, if its trace is recorded.
@@ -193,6 +210,7 @@ pub(crate) fn in_request(f: impl FnOnce()) {
 
 /// Ends the spans of the request of this thread. The calls still open (a fatal error) end now.
 pub(crate) fn finish() {
+    crate::profile::request_end();
     let Some(trace) = TRACE.take() else {
         return;
     };
@@ -231,6 +249,7 @@ impl FcallObserver for Observer {
             return;
         }
         let mut attributes = vec![KeyValue::new("code.function.name", name.clone())];
+        attributes.extend(profile_attributes());
         if let Some(query) = query(&lower, execute_data) {
             attributes.push(KeyValue::new("db.query.text", query));
         }

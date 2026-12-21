@@ -41,6 +41,9 @@ pub struct EngineConfig {
     pub defines: Vec<String>,
     /// Record OpenTelemetry spans for the requests (`otel` feature, ignored without).
     pub trace: Option<TraceConfig>,
+    /// Sample the stacks of the requests ([`profile`](crate::profile), `otel` feature, ignored
+    /// without).
+    pub profile: bool,
 }
 
 /// What the workers record in the trace of a request.
@@ -163,6 +166,10 @@ impl Engine {
             }
             crate::env::startup(ext_php_rs::PHP_ZTS);
             crate::log::capture_stderr();
+        }
+        #[cfg(feature = "otel")]
+        if config.profile {
+            crate::profile::install();
         }
 
         Ok(Self { module, ini_entries })

@@ -101,6 +101,25 @@ pub struct Config {
     #[arg(long)]
     pub no_default_trace_functions: bool,
 
+    /// The ratio of the requests to a host and a path whose trace is recorded, instead of
+    /// `OTEL_TRACES_SAMPLER`: `[HOST]/PATH=RATIO`, `HOST` a name or `*.domain`, `PATH` a path or a
+    /// prefix ending with `*`, `RATIO` from 0 to 1. The first that matches applies. A request with
+    /// the trace of its client (`traceparent`) follows it. Repeatable.
+    #[arg(long, value_name = "RULE")]
+    pub trace_sample: Vec<hyperphp_tower::otel::SampleRule>,
+
+    /// A query parameter whose value the traces do not have (`REDACTED` in `url.query`), as a
+    /// token: in addition to the ones of the OpenTelemetry conventions (`sig`, `Signature`...).
+    /// Repeatable.
+    #[arg(long, value_name = "NAME")]
+    pub trace_redact_query: Vec<String>,
+
+    /// Sample the stacks of the PHP requests, 101 times a second, and send them to the continuous
+    /// profiling of the Sentry project of `SENTRY_DSN` (with `SENTRY_RELEASE` and
+    /// `SENTRY_ENVIRONMENT`). With `--trace`, the spans of PHP link to their samples.
+    #[arg(long)]
+    pub profile: bool,
+
     /// Send the logs with OTLP, as `--trace` does with the traces: what PHP writes to
     /// `php://stderr` (Monolog) and the errors it logs, linked to the trace of their request, and the
     /// logs of the server.

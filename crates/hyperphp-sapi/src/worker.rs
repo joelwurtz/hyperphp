@@ -126,12 +126,14 @@ pub fn work(jobs: &Arc<dyn JobSource>, options: &WorkerOptions) {
     crate::signals::unblock_php_timers();
 
     if let Some(script) = &options.script {
-        return run_worker(jobs, script);
+        run_worker(jobs, script);
+    } else {
+        while let Some(context) = jobs.recv() {
+            run_request(context);
+        }
     }
-
-    while let Some(context) = jobs.recv() {
-        run_request(context);
-    }
+    #[cfg(feature = "otel")]
+    crate::profile::thread_end();
 }
 
 /// Makes `context` the request of this thread, for the next SAPI activation: the `served`-th

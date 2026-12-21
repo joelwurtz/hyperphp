@@ -10,6 +10,8 @@
 //!   the server records ([`RequestInfo::trace`](request::RequestInfo::trace)), and for the PHP
 //!   functions of [`TraceConfig`], with the tracer provider of the process
 //!   (`opentelemetry::global`).
+//! - With the `otel` feature too, [`profile`] samples the stacks of the requests, for the profiler
+//!   of Sentry ([`EngineConfig::profile`]).
 //! - With the `threads` feature, [`threads::ThreadPool`] runs PHP threads in this process. It needs
 //!   a thread safe (ZTS) PHP: the build fails otherwise.
 //!
@@ -26,6 +28,8 @@ mod ffi;
 mod lifecycle;
 mod log;
 mod module;
+#[cfg(feature = "otel")]
+pub mod profile;
 pub mod request;
 mod sapi;
 pub mod signals;

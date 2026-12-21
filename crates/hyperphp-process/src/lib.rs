@@ -30,6 +30,8 @@ mod ipc;
 #[cfg(feature = "otel")]
 pub mod otel;
 mod pool;
+#[cfg(feature = "otel")]
+pub mod profile;
 mod shm;
 mod zygote;
 

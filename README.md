@@ -147,8 +147,9 @@ hyperphp [ROOT] [--listen ADDR]... [--mode auto|threads|process] [--workers N]
          [--io-threads N] [--max-requests N] [--queue-size N] [--queue-timeout 30s]
          [--body-buffer-size BYTES] [--fallback index.php] [--index index.php]
          [--worker script.php] [-c php.ini | -n] [-d name=value]... [--metrics-listen ADDR]
-         [--trace [--trace-function NAME]... [--no-default-trace-functions]] [--export-logs]
-         [--shutdown-timeout 30s] [--debug]
+         [--trace [--trace-function NAME]... [--no-default-trace-functions]
+                  [--trace-sample RULE]... [--trace-redact-query NAME]...]
+         [--export-logs] [--profile] [--shutdown-timeout 30s] [--debug]
 ```
 
 `--listen` and `--metrics-listen` take `host:port`, `:port` or `unix:/path`.
@@ -194,6 +195,27 @@ The service is `hyperphp` unless `OTEL_SERVICE_NAME` names it. `OTEL_TRACES_SAMP
 `OTEL_TRACES_SAMPLER_ARG` choose the requests to record: all of them by default, and the ones the
 client records when it sends a `traceparent`.
 
+`--trace-sample [HOST]/PATH=RATIO` records another ratio of the requests to a host and a path:
+`HOST` a name or `*.domain` (any host without it), `PATH` a path or a prefix ending with `*`,
+`RATIO` from 0 to 1. The first rule that matches applies; a request with the trace of its client
+follows the client:
+
+```sh
+OTEL_TRACES_SAMPLER=parentbased_traceidratio OTEL_TRACES_SAMPLER_ARG=0.01 \
+hyperphp --trace --trace-sample 'admin.example.com/*=1' --trace-sample '/health=0' public
+```
+
+The server decides before PHP runs: a request it does not record costs PHP nothing.
+
+The trace has the query of the URL (`url.query`), without the values of the secrets the
+conventions of OpenTelemetry list (`sig`, `Signature`, `X-Goog-Signature`, `AWSAccessKeyId`):
+`--trace-redact-query key` adds one, `key=REDACTED` in the trace.
+
+PHP gets the span of the server for its request, recorded or not, as a W3C `traceparent` in
+`$_SERVER['HYPERPHP_TRACEPARENT']` (`00-<trace id>-<span id>-<flags>`): what PHP reports goes in
+the trace of the server with it, as the errors of Sentry with
+`Sentry\State\Scope::registerExternalPropagationContext()`.
+
 A trace has:
 
 - the server span, `GET /index.php`, from the request to the end of its response. With a route,
@@ -234,6 +256,28 @@ the server. A record belongs to its request: with `--trace`, it has the trace an
 the request. Its level comes from the line when it has one: Monolog's `app.ERROR:` or JSON
 `"level_name"`, Symfony's `[error]`; a line without one is `INFO`, a PHP error `ERROR`, a warning
 `WARN`.
+
+## Profiles
+
+`--profile` samples the stack of the PHP requests 101 times a second, and sends the samples to the
+continuous profiling of the Sentry project of `SENTRY_DSN`, with `SENTRY_RELEASE` and
+`SENTRY_ENVIRONMENT` (`production` by default):
+
+```sh
+SENTRY_DSN=https://<key>@o1.ingest.sentry.io/<project> hyperphp --profile --trace public
+```
+
+A thread of the process sets the interrupt flag of PHP (`EG(vm_interrupt)`) for each PHP thread
+running a request, as `max_execution_time` does; PHP reads its stack at the next instruction that
+checks it, on its own thread (`zend_interrupt_function`), as Excimer does. A worker between two
+requests gets no sample. A call that holds PHP, as a query, ends before PHP reads the stack: the
+sample after it starts one tick after the previous one, and the wait shows in the function that
+made the call.
+
+Each worker process sends its samples from a thread of its own, every 60 s and when it stops, in
+`profile_chunk` envelopes (sample format v2) of up to 10 waiting; above, a chunk is dropped. With
+`--trace`, the spans of PHP have `sentry.profiler_id` and `thread.id`, so that Sentry finds the
+samples of a span.
 
 ## Build
 

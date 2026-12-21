@@ -27,10 +27,18 @@ pub(crate) fn job(
     body: RequestBody,
     deadline: Instant,
     trace: Option<TraceParent>,
+    traceparent: Option<String>,
 ) -> Option<(Job, flume::Receiver<ResponseStart>)> {
     let mut info = request_info(parts, script)?;
     info.trace = trace;
-    let server_vars = server_vars(parts, script);
+    let mut server_vars = server_vars(parts, script);
+    // After the variables of the script: the server has the last word on its trace.
+    #[cfg(feature = "otel")]
+    if let Some(traceparent) = traceparent {
+        server_vars.push(crate::otel::TRACEPARENT_SERVER_VAR.as_bytes(), traceparent.as_bytes());
+    }
+    #[cfg(not(feature = "otel"))]
+    let _ = traceparent;
     let (respond, response) = respond_channel();
 
     Some((

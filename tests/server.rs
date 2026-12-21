@@ -1266,11 +1266,19 @@ fn unreadable_script_is_forbidden() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// An OTLP collector, over HTTP with JSON: keeps the spans and the log records it receives.
+/// An OTLP collector, over HTTP with JSON: keeps the spans and the log records it receives. It is
+/// a Sentry project too: keeps the envelopes.
 struct Collector {
     port: u16,
     spans: Arc<Mutex<Vec<serde_json::Value>>>,
     logs: Arc<Mutex<Vec<serde_json::Value>>>,
+    envelopes: Arc<Mutex<Vec<String>>>,
+}
+
+struct Received {
+    spans: Arc<Mutex<Vec<serde_json::Value>>>,
+    logs: Arc<Mutex<Vec<serde_json::Value>>>,
+    envelopes: Arc<Mutex<Vec<String>>>,
 }
 
 impl Collector {
@@ -1279,24 +1287,36 @@ impl Collector {
         let port = listener.local_addr().unwrap().port();
         let spans = Arc::new(Mutex::new(Vec::new()));
         let logs = Arc::new(Mutex::new(Vec::new()));
+        let envelopes = Arc::new(Mutex::new(Vec::new()));
 
-        let received = (spans.clone(), logs.clone());
+        let received = Arc::new(Received {
+            spans: spans.clone(),
+            logs: logs.clone(),
+            envelopes: envelopes.clone(),
+        });
         std::thread::spawn(move || {
             for stream in listener.incoming().map_while(Result::ok) {
-                let (spans, logs) = received.clone();
-                std::thread::spawn(move || Self::serve(stream, &spans, &logs));
+                let received = received.clone();
+                std::thread::spawn(move || Self::serve(stream, &received));
             }
         });
 
-        Self { port, spans, logs }
+        Self {
+            port,
+            spans,
+            logs,
+            envelopes,
+        }
     }
 
-    fn serve(stream: TcpStream, spans: &Mutex<Vec<serde_json::Value>>, logs: &Mutex<Vec<serde_json::Value>>) {
+    fn serve(stream: TcpStream, received: &Received) {
+        let Received { spans, logs, envelopes } = received;
         let mut reader = BufReader::new(stream.try_clone().unwrap());
         let mut stream = stream;
         loop {
             let mut length = 0;
             let mut line = String::new();
+            let mut request_line = String::new();
             loop {
                 line.clear();
                 if reader.read_line(&mut line).unwrap_or(0) == 0 {
@@ -1304,6 +1324,9 @@ impl Collector {
                 }
                 if line == "\r\n" {
                     break;
+                }
+                if request_line.is_empty() {
+                    request_line.clone_from(&line);
                 }
                 if let Some((name, value)) = line.split_once(':')
                     && name.eq_ignore_ascii_case("content-length")
@@ -1313,6 +1336,14 @@ impl Collector {
             }
             let mut body = vec![0; length];
             reader.read_exact(&mut body).unwrap();
+
+            if request_line.contains("/envelope/") {
+                envelopes.lock().unwrap().push(String::from_utf8(body).unwrap());
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{}")
+                    .unwrap();
+                continue;
+            }
 
             let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
             for resource in request["resourceSpans"].as_array().into_iter().flatten() {
@@ -1365,6 +1396,22 @@ impl Collector {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// The payloads of the `profile_chunk` items received.
+    fn profile_chunks(&self) -> Vec<serde_json::Value> {
+        let envelopes = self.envelopes.lock().unwrap();
+        let mut chunks = Vec::new();
+        for envelope in envelopes.iter() {
+            let lines = envelope.lines().collect::<Vec<_>>();
+            for item in lines[1..].chunks(2) {
+                let header: serde_json::Value = serde_json::from_str(item[0]).unwrap();
+                if header["type"] == "profile_chunk" {
+                    chunks.push(serde_json::from_str(item[1]).unwrap());
+                }
+            }
+        }
+        chunks
     }
 
     fn trace(&self, trace_id: &str) -> Vec<serde_json::Value> {
@@ -1483,6 +1530,136 @@ fn traces_follow_the_request_into_php() {
         assert_eq!(
             attribute(failure, "exception.type").as_deref(),
             Some("RuntimeException"),
+            "{mode}"
+        );
+    }
+}
+
+#[test]
+fn php_has_the_trace_of_its_request_with_the_secrets_of_the_query_redacted() {
+    const TRACE: &str = "0af7651916cd43dd8448eb211c80319c";
+
+    for mode in modes() {
+        let collector = Collector::start();
+        let server = traced_server(
+            mode,
+            &collector,
+            &["--trace-redact-query", "key", "--trace-sample", "/traceparent.php=0"],
+        );
+
+        // No trace of the client: the rule leaves it out, PHP still gets its trace.
+        let unsampled = client()
+            .get(server.url("/traceparent.php"))
+            .send()
+            .unwrap()
+            .text()
+            .unwrap();
+        let parts = unsampled.split('-').collect::<Vec<_>>();
+        assert_eq!(parts.len(), 4, "{mode}: {unsampled}");
+        assert_eq!((parts[0], parts[3]), ("00", "00"), "{mode}: {unsampled}");
+
+        // The trace of the client, sampled: the rule does not apply.
+        let sampled = client()
+            .get(server.url("/traceparent.php?key=secret&page=2"))
+            .header("traceparent", format!("00-{TRACE}-b7ad6b7169203331-01"))
+            .send()
+            .unwrap()
+            .text()
+            .unwrap();
+        let spans = collector.wait(TRACE, 6);
+        let request = spans.iter().find(|s| s["kind"] == 2).unwrap();
+        assert_eq!(
+            sampled,
+            format!("00-{TRACE}-{}-01", request["spanId"].as_str().unwrap()),
+            "{mode}"
+        );
+        assert_eq!(
+            attribute(request, "url.query").as_deref(),
+            Some("key=REDACTED&page=2"),
+            "{mode}"
+        );
+        assert!(collector.trace(parts[1]).is_empty(), "{mode}");
+    }
+}
+
+#[test]
+fn the_profiler_samples_the_stacks_of_php_and_links_them_to_the_trace() {
+    const TRACE: &str = "0af7651916cd43dd8448eb211c80319c";
+
+    for mode in modes() {
+        let collector = Collector::start();
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/root");
+        let endpoint = collector.endpoint();
+        let dsn = format!("http://key@127.0.0.1:{}/42", collector.port);
+        let server = Server::start_with_env(
+            &root,
+            mode,
+            &["--workers", "1", "--trace", "--profile"],
+            &[
+                ("OTEL_EXPORTER_OTLP_ENDPOINT", &endpoint),
+                ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json"),
+                ("OTEL_BSP_SCHEDULE_DELAY", "50"),
+                ("SENTRY_DSN", &dsn),
+                ("SENTRY_RELEASE", "app@1"),
+            ],
+        );
+        let response = client()
+            .get(server.url("/profile.php"))
+            .header("traceparent", format!("00-{TRACE}-b7ad6b7169203331-01"))
+            .send()
+            .unwrap();
+        assert_eq!(response.text().unwrap(), "done", "{mode}");
+        let spans = collector.wait(TRACE, 6);
+        // The worker sends its samples as it stops.
+        drop(server);
+
+        let chunks = collector.profile_chunks();
+        assert_eq!(chunks.len(), 1, "{mode}: {chunks:#?}");
+        let chunk = &chunks[0];
+        assert_eq!(chunk["version"], "2", "{mode}");
+        assert_eq!(chunk["platform"], "php", "{mode}");
+        assert_eq!(chunk["release"], "app@1", "{mode}");
+        let profile = &chunk["profile"];
+        let samples = profile["samples"].as_array().unwrap();
+        // 200 ms at 101 Hz, with a margin for a loaded machine.
+        assert!(samples.len() >= 5, "{mode}: {} samples", samples.len());
+        let frames = profile["frames"].as_array().unwrap();
+        let spin = frames.iter().position(|f| f["function"] == "spin").unwrap();
+        // The loop, where PHP checks its interrupts.
+        let line = frames[spin]["lineno"].as_u64();
+        assert!(matches!(line, Some(6 | 7)), "{mode}: {:#?}", frames[spin]);
+        assert!(
+            frames[spin]["abs_path"].as_str().unwrap().ends_with("/profile.php"),
+            "{mode}"
+        );
+        let main = frames
+            .iter()
+            .position(|f| f["function"].as_str().unwrap().ends_with("/profile.php"));
+        let microtime = frames.iter().position(|f| f["function"] == "microtime").unwrap();
+        assert_eq!(
+            frames[microtime],
+            serde_json::json!({"function": "microtime"}),
+            "{mode}"
+        );
+        let stacks = profile["stacks"].as_array().unwrap();
+        // From the function running, an internal one or `spin`, to the code of the file.
+        assert!(
+            stacks.iter().any(|stack| {
+                let stack = stack.as_array().unwrap();
+                (stack[0] == spin || (stack[0] == microtime && stack[1] == spin)) && stack.last() == Some(&main.into())
+            }),
+            "{mode}: {stacks:#?} {frames:#?}"
+        );
+
+        let php = span(&spans, "php");
+        assert_eq!(
+            attribute(php, "sentry.profiler_id").as_deref(),
+            chunk["profiler_id"].as_str(),
+            "{mode}"
+        );
+        assert_eq!(
+            attribute(php, "thread.id").as_deref(),
+            samples[0]["thread_id"].as_str(),
             "{mode}"
         );
     }

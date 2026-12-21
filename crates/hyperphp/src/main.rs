@@ -102,7 +102,11 @@ fn main() -> ExitCode {
     hyperphp_tower::block_php_timers();
 
     // Before the pool: its spans go to the exporter of the process.
-    let tracer = match config.trace.then(hyperphp_tower::otel::install).transpose() {
+    let tracer = match config
+        .trace
+        .then(|| hyperphp_tower::otel::install(config.trace_sample.clone()))
+        .transpose()
+    {
         Ok(tracer) => tracer,
         Err(err) => {
             tracing::error!("cannot export the traces: {err}");
@@ -114,6 +118,24 @@ fn main() -> ExitCode {
         Ok(logger) => logger,
         Err(err) => {
             tracing::error!("cannot export the logs: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if config.profile
+        && let Err(err) = hyperphp_tower::otel::profile::Dsn::from_env()
+    {
+        tracing::error!("cannot export the profiles: {err} in SENTRY_DSN");
+        return ExitCode::FAILURE;
+    }
+    // PHP threads run in this process, which exports their samples.
+    let profiler = match (config.profile && mode == PoolMode::Threads)
+        .then(hyperphp_tower::otel::profile::install)
+        .transpose()
+    {
+        Ok(profiler) => profiler,
+        Err(err) => {
+            tracing::error!("cannot export the profiles: {err}");
             return ExitCode::FAILURE;
         }
     };
@@ -142,6 +164,9 @@ fn main() -> ExitCode {
     let mut php = PhpLayer::new(pool.clone(), routes)
         .body_buffer_size(config.body_buffer_size)
         .queue_timeout(config.queue_timeout);
+    for name in &config.trace_redact_query {
+        php = php.redact_query_parameter(name);
+    }
     if let Some(listener) = metrics_listener {
         let mut registry = prometheus_client::registry::Registry::default();
         metrics::register_info(&mut registry, mode_name(mode));
@@ -215,6 +240,9 @@ fn main() -> ExitCode {
     if let Some(logger) = logger {
         let _ = logger.shutdown();
     }
+    if let Some(profiler) = profiler {
+        profiler.shutdown();
+    }
 
     ExitCode::SUCCESS
 }
@@ -241,6 +269,9 @@ fn start_pool(config: &Config, root: &std::path::Path, mode: PoolMode) -> Result
     }
     if config.export_logs {
         pool = pool.export_logs();
+    }
+    if config.profile {
+        pool = pool.profile();
     }
     if config.trace {
         let mut trace = TraceConfig::default();

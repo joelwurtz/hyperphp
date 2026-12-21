@@ -5,16 +5,19 @@
 //!
 //! Each process exports its own: a worker process installs its exporters after the fork.
 
-use std::sync::OnceLock;
+use std::{fmt, str::FromStr, sync::OnceLock};
 
-use opentelemetry::{KeyValue, global};
+use opentelemetry::{
+    Context, KeyValue, global,
+    trace::{Link, SpanKind, TraceContextExt, TraceId},
+};
 use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
 use opentelemetry_otlp::{ExporterBuildError, LogExporter, SpanExporter};
 use opentelemetry_sdk::{
     Resource,
     logs::{SdkLogger, SdkLoggerProvider},
     propagation::TraceContextPropagator,
-    trace::SdkTracerProvider,
+    trace::{Config, Sampler, SamplingResult, SdkTracerProvider, ShouldSample},
 };
 use tracing::{Level, Subscriber};
 use tracing_subscriber::{
@@ -27,17 +30,150 @@ use tracing_subscriber::{
 /// the W3C trace context propagator. Call [`SdkTracerProvider::shutdown`] on the result before the
 /// process exits: it sends the spans not sent yet.
 ///
+/// A trace that starts here, without a parent, is sampled at the ratio of the first of `rules`
+/// that matches its span, or else as `OTEL_TRACES_SAMPLER` says. A span with a parent is always
+/// sampled as `OTEL_TRACES_SAMPLER` says: by default, as its parent.
+///
 /// The service is `hyperphp` unless `OTEL_SERVICE_NAME` or `OTEL_RESOURCE_ATTRIBUTES` name it.
-pub fn install() -> Result<SdkTracerProvider, ExporterBuildError> {
+pub fn install(rules: Vec<SampleRule>) -> Result<SdkTracerProvider, ExporterBuildError> {
     let exporter = SpanExporter::builder().with_http().build()?;
-    let provider = SdkTracerProvider::builder()
+    let mut provider = SdkTracerProvider::builder()
         .with_batch_exporter(exporter)
-        .with_resource(resource())
-        .build();
+        .with_resource(resource());
+    if !rules.is_empty() {
+        provider = provider.with_sampler(RuleSampler {
+            rules,
+            fallback: Config::default().sampler,
+        });
+    }
+    let provider = provider.build();
     global::set_tracer_provider(provider.clone());
     global::set_text_map_propagator(TraceContextPropagator::new());
 
     Ok(provider)
+}
+
+/// The sampling ratio of the traces of the requests to a host and a path, from
+/// `[HOST]/PATH=RATIO`: `HOST` is a name, or `*.domain` for its subdomains, any host without it;
+/// `PATH` is a path, or a prefix ending with `*`. `RATIO` goes from 0 (none) to 1 (all).
+///
+/// It reads the attributes `server.address` and `url.path` that the span has from its start.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SampleRule {
+    host: Option<String>,
+    path: String,
+    prefix: bool,
+    ratio: f64,
+}
+
+impl SampleRule {
+    fn matches(&self, host: Option<&str>, path: &str) -> bool {
+        let host_matches = match (&self.host, host) {
+            (None, _) => true,
+            (Some(_), None) => false,
+            (Some(rule), Some(host)) => match rule.strip_prefix("*.") {
+                Some(domain) => host
+                    .len()
+                    .checked_sub(domain.len() + 1)
+                    .is_some_and(|dot| host.as_bytes()[dot] == b'.' && host[dot + 1..].eq_ignore_ascii_case(domain)),
+                None => host.eq_ignore_ascii_case(rule),
+            },
+        };
+        host_matches
+            && if self.prefix {
+                path.starts_with(&self.path)
+            } else {
+                path == self.path
+            }
+    }
+}
+
+/// A [`SampleRule`] that does not parse.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidSampleRule(String);
+
+impl fmt::Display for InvalidSampleRule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "invalid sampling rule `{}`: expected `[HOST]/PATH=RATIO`, RATIO from 0 to 1",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for InvalidSampleRule {}
+
+impl FromStr for SampleRule {
+    type Err = InvalidSampleRule;
+
+    fn from_str(rule: &str) -> Result<Self, Self::Err> {
+        let invalid = || InvalidSampleRule(rule.to_owned());
+        let (target, ratio) = rule.rsplit_once('=').ok_or_else(invalid)?;
+        let ratio: f64 = ratio.trim().parse().map_err(|_| invalid())?;
+        if !(0.0..=1.0).contains(&ratio) {
+            return Err(invalid());
+        }
+        let slash = target.find('/').ok_or_else(invalid)?;
+        let (host, path) = target.split_at(slash);
+        let (path, prefix) = match path.strip_suffix('*') {
+            Some(path) => (path, true),
+            None => (path, false),
+        };
+        Ok(Self {
+            host: (!host.is_empty()).then(|| host.to_owned()),
+            path: path.to_owned(),
+            prefix,
+            ratio,
+        })
+    }
+}
+
+/// The sampler of [`install`] with rules.
+#[derive(Debug, Clone)]
+struct RuleSampler {
+    rules: Vec<SampleRule>,
+    fallback: Box<dyn ShouldSample>,
+}
+
+impl ShouldSample for RuleSampler {
+    fn should_sample(
+        &self,
+        parent_context: Option<&Context>,
+        trace_id: TraceId,
+        name: &str,
+        span_kind: &SpanKind,
+        attributes: &[KeyValue],
+        links: &[Link],
+    ) -> SamplingResult {
+        let has_parent = parent_context.is_some_and(|context| context.span().span_context().is_valid());
+        let rule = if has_parent {
+            None
+        } else {
+            let attribute = |key: &str| {
+                attributes
+                    .iter()
+                    .find(|attribute| attribute.key.as_str() == key)
+                    .map(|attribute| attribute.value.as_str())
+            };
+            let host = attribute("server.address");
+            let path = attribute("url.path");
+            path.and_then(|path| self.rules.iter().find(|rule| rule.matches(host.as_deref(), &path)))
+        };
+        match rule {
+            Some(rule) => Sampler::TraceIdRatioBased(rule.ratio).should_sample(
+                parent_context,
+                trace_id,
+                name,
+                span_kind,
+                attributes,
+                links,
+            ),
+            None => self
+                .fallback
+                .should_sample(parent_context, trace_id, name, span_kind, attributes, links),
+        }
+    }
 }
 
 static LOGS: OnceLock<OpenTelemetryTracingBridge<SdkLoggerProvider, SdkLogger>> = OnceLock::new();
@@ -93,4 +229,84 @@ fn resource() -> Resource {
         resource.with_service_name("hyperphp")
     }
     .build()
+}
+
+#[cfg(test)]
+mod tests {
+    use opentelemetry::trace::{SpanContext, SpanId, TraceFlags, TraceState};
+    use opentelemetry_sdk::trace::SamplingDecision;
+
+    use super::*;
+
+    fn sampled(sampler: &RuleSampler, parent: Option<&Context>, host: &str, path: &str) -> bool {
+        let attributes = [
+            KeyValue::new("server.address", host.to_owned()),
+            KeyValue::new("url.path", path.to_owned()),
+        ];
+        let result = sampler.should_sample(
+            parent,
+            TraceId::from(0x7fff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_u128),
+            "GET",
+            &SpanKind::Server,
+            &attributes,
+            &[],
+        );
+        result.decision == SamplingDecision::RecordAndSample
+    }
+
+    #[test]
+    fn the_first_rule_that_matches_the_host_and_the_path_samples_a_trace() {
+        let sampler = RuleSampler {
+            rules: vec![
+                "api.example.com/agent-*=0".parse().unwrap(),
+                "*.example.com/admin=0".parse().unwrap(),
+                "/health=0".parse().unwrap(),
+            ],
+            fallback: Box::new(Sampler::AlwaysOn),
+        };
+
+        assert!(!sampled(&sampler, None, "api.example.com", "/agent-project"));
+        assert!(!sampled(&sampler, None, "API.example.com", "/agent-"));
+        assert!(sampled(&sampler, None, "www.example.com", "/agent-project"));
+        assert!(!sampled(&sampler, None, "www.example.com", "/admin"));
+        assert!(sampled(&sampler, None, "www.example.com", "/admin/users"));
+        assert!(sampled(&sampler, None, "example.com", "/admin"));
+        assert!(sampled(&sampler, None, "notexample.com", "/admin"));
+        assert!(!sampled(&sampler, None, "anything", "/health"));
+        assert!(sampled(&sampler, None, "anything", "/"));
+    }
+
+    #[test]
+    fn a_span_with_a_parent_is_sampled_as_the_fallback_says() {
+        let sampler = RuleSampler {
+            rules: vec!["/agent-*=0".parse().unwrap()],
+            fallback: Box::new(Sampler::ParentBased(Box::new(Sampler::AlwaysOff))),
+        };
+        let parent = Context::new().with_remote_span_context(SpanContext::new(
+            TraceId::from(1_u128),
+            SpanId::from(1_u64),
+            TraceFlags::SAMPLED,
+            true,
+            TraceState::default(),
+        ));
+
+        assert!(sampled(&sampler, Some(&parent), "example.com", "/agent-project"));
+        assert!(!sampled(&sampler, None, "example.com", "/other"));
+    }
+
+    #[test]
+    fn rules_parse() {
+        assert_eq!(
+            "/agent-*=0.0001".parse::<SampleRule>().unwrap(),
+            SampleRule {
+                host: None,
+                path: "/agent-".to_owned(),
+                prefix: true,
+                ratio: 0.0001,
+            }
+        );
+        for invalid in ["/x", "example.com=1", "/x=2", "/x=-1", "/x=a"] {
+            assert!(invalid.parse::<SampleRule>().is_err(), "{invalid}");
+        }
+    }
 }

@@ -235,13 +235,20 @@ fn run(fd: RawFd) -> i32 {
                     }
                 };
                 // Each worker exports its spans and logs: the exporters have a thread, the zygote
-                // has none.
+                // has none. Its spans have the one of the server as parent: no rule samples them.
                 #[cfg(feature = "otel")]
                 let tracer = match &config.engine.trace {
-                    Some(_) => crate::otel::install()
+                    Some(_) => crate::otel::install(Vec::new())
                         .inspect_err(|err| tracing::error!("cannot export the traces: {err}"))
                         .ok(),
                     None => None,
+                };
+                #[cfg(feature = "otel")]
+                let profiler = match config.engine.profile {
+                    true => crate::profile::install()
+                        .inspect_err(|err| tracing::error!("cannot export the profiles: {err}"))
+                        .ok(),
+                    false => None,
                 };
                 #[cfg(feature = "otel")]
                 let logger = match config.export_logs {
@@ -258,6 +265,10 @@ fn run(fd: RawFd) -> i32 {
                 #[cfg(feature = "otel")]
                 if let Some(tracer) = tracer {
                     let _ = tracer.shutdown();
+                }
+                #[cfg(feature = "otel")]
+                if let Some(profiler) = profiler {
+                    profiler.shutdown();
                 }
                 #[cfg(feature = "otel")]
                 if let Some(logger) = logger {

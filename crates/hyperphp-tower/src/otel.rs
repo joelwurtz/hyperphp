@@ -23,14 +23,42 @@ use opentelemetry::{
 };
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
-pub use hyperphp_process::otel::{install, install_logs, log_layer};
+pub use hyperphp_process::{
+    otel::{InvalidSampleRule, SampleRule, install, install_logs, log_layer},
+    profile,
+};
 pub use hyperphp_sapi::TraceConfig;
 
 use crate::PhpScript;
 
-/// The tracer of the server spans.
-pub(crate) fn tracer() -> BoxedTracer {
-    global::tracer("hyperphp")
+/// The query parameters whose values the traces never have, as the semantic conventions of
+/// OpenTelemetry list them: [`PhpLayer::redact_query_parameter`](crate::PhpLayer::redact_query_parameter)
+/// adds others.
+pub const DEFAULT_REDACTED_QUERY_PARAMETERS: &[&str] = &["AWSAccessKeyId", "Signature", "sig", "X-Goog-Signature"];
+
+/// The variable of `$_SERVER` with the span of the server for the request, as a W3C
+/// `traceparent`: PHP links what it reports to the trace with it.
+pub const TRACEPARENT_SERVER_VAR: &str = "HYPERPHP_TRACEPARENT";
+
+/// What the server spans of a layer need.
+pub(crate) struct Tracing {
+    tracer: BoxedTracer,
+    /// Query parameters whose values are `REDACTED` in `url.query`.
+    redacted_query: Vec<String>,
+}
+
+impl Tracing {
+    /// With the tracer provider of the process as it is now.
+    pub(crate) fn new(redacted_query: Vec<String>) -> Self {
+        Self {
+            tracer: global::tracer("hyperphp"),
+            redacted_query,
+        }
+    }
+
+    pub(crate) fn redacted_query(&self) -> &[String] {
+        &self.redacted_query
+    }
 }
 
 struct Headers<'a>(&'a HeaderMap);
@@ -48,7 +76,7 @@ impl Extractor for Headers<'_> {
 /// The server span of a PHP request: it ends when it is dropped, with the response body.
 pub(crate) struct RequestSpan {
     span: BoxedSpan,
-    tracer: Arc<BoxedTracer>,
+    tracing: Arc<Tracing>,
     /// The context of `span`, for its children.
     context: Context,
     method: String,
@@ -60,17 +88,25 @@ pub(crate) struct RequestSpan {
 
 impl RequestSpan {
     /// Starts the span of a request, and gives what the worker needs when it is sampled.
-    pub(crate) fn start(tracer: &Arc<BoxedTracer>, parts: &Parts, script: &PhpScript) -> (Self, Option<TraceParent>) {
+    pub(crate) fn start(tracing: &Arc<Tracing>, parts: &Parts, script: &PhpScript) -> (Self, Option<TraceParent>) {
         let parent = parent(&parts.headers);
         let method = parts.method.as_str().to_owned();
+        let authority = authority(parts);
 
+        // The sampler decides with the host and the path, the other attributes are only for a span
+        // recorded.
+        let mut sampled = vec![KeyValue::new("url.path", parts.uri.path().to_owned())];
+        if let Some(authority) = &authority {
+            sampled.push(KeyValue::new("server.address", authority.host().to_owned()));
+        }
+        let tracer = &tracing.tracer;
         let mut span = tracer
             .span_builder(method.clone())
             .with_kind(SpanKind::Server)
-            .start_with_context(&**tracer, &parent);
-        // The attributes only for a span recorded: the sampler decided without them.
+            .with_attributes(sampled)
+            .start_with_context(tracer, &parent);
         let trace = if span.is_recording() {
-            set_request_attributes(&mut span, &method, parts, script);
+            set_request_attributes(&mut span, &method, parts, script, authority, &tracing.redacted_query);
             let context = span.span_context();
             context.is_sampled().then(|| TraceParent {
                 trace_id: context.trace_id().to_bytes(),
@@ -83,7 +119,7 @@ impl RequestSpan {
         let this = Self {
             context: Context::new().with_remote_span_context(span.span_context().clone()),
             span,
-            tracer: tracer.clone(),
+            tracing: tracing.clone(),
             method,
             send: None,
             sent: 0,
@@ -91,14 +127,26 @@ impl RequestSpan {
         (this, trace)
     }
 
+    /// The span as a W3C `traceparent`, recorded or not: the trace PHP reports in.
+    pub(crate) fn traceparent(&self) -> String {
+        let context = self.span.span_context();
+        format!(
+            "00-{}-{}-{:02x}",
+            context.trace_id(),
+            context.span_id(),
+            context.trace_flags().to_u8()
+        )
+    }
+
     /// The request body was read from `start` to now, before the request went to a worker. A
     /// body larger than the buffer goes on to PHP as it reads it.
     pub(crate) fn body_read(&self, start: SystemTime) {
         if self.span.is_recording() {
-            self.tracer
+            let tracer = &self.tracing.tracer;
+            tracer
                 .span_builder("read body")
                 .with_start_time(start)
-                .start_with_context(&*self.tracer, &self.context)
+                .start_with_context(tracer, &self.context)
                 .end();
         }
     }
@@ -113,10 +161,11 @@ impl RequestSpan {
         if !self.span.is_recording() {
             return;
         }
+        let tracer = &self.tracing.tracer;
         self.send = Some(
-            self.tracer
+            tracer
                 .span_builder("send response")
-                .start_with_context(&*self.tracer, &self.context),
+                .start_with_context(tracer, &self.context),
         );
         self.span
             .set_attribute(KeyValue::new("http.response.status_code", i64::from(status.as_u16())));
@@ -145,30 +194,38 @@ impl Drop for RequestSpan {
     }
 }
 
-/// The attributes of the server span of a request, until its response.
-fn set_request_attributes(span: &mut BoxedSpan, method: &str, parts: &Parts, script: &PhpScript) {
+/// The host the request is for: its `Host` header, or else the authority of its URI.
+fn authority(parts: &Parts) -> Option<http::uri::Authority> {
+    parts
+        .headers
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok()?.parse::<http::uri::Authority>().ok())
+        .or_else(|| parts.uri.authority().cloned())
+}
+
+/// The attributes of the server span of a request, until its response, besides the ones of its
+/// start.
+fn set_request_attributes(
+    span: &mut BoxedSpan,
+    method: &str,
+    parts: &Parts,
+    script: &PhpScript,
+    authority: Option<http::uri::Authority>,
+    redacted_query: &[String],
+) {
     // Without a route, the script: few names, as a route would give.
     span.update_name(format!("{method} {}", script.name));
     span.set_attribute(KeyValue::new("http.request.method", method.to_owned()));
-    span.set_attribute(KeyValue::new("url.path", parts.uri.path().to_owned()));
     span.set_attribute(KeyValue::new("url.scheme", if script.https { "https" } else { "http" }));
     span.set_attribute(KeyValue::new(
         "network.protocol.version",
         protocol_version(parts.version),
     ));
     if let Some(query) = parts.uri.query() {
-        span.set_attribute(KeyValue::new("url.query", query.to_owned()));
+        span.set_attribute(KeyValue::new("url.query", redact_query(query, redacted_query)));
     }
-    let authority = parts
-        .headers
-        .get(header::HOST)
-        .and_then(|h| h.to_str().ok()?.parse::<http::uri::Authority>().ok())
-        .or_else(|| parts.uri.authority().cloned());
-    if let Some(authority) = authority {
-        span.set_attribute(KeyValue::new("server.address", authority.host().to_owned()));
-        if let Some(port) = authority.port_u16() {
-            span.set_attribute(KeyValue::new("server.port", i64::from(port)));
-        }
+    if let Some(port) = authority.and_then(|authority| authority.port_u16()) {
+        span.set_attribute(KeyValue::new("server.port", i64::from(port)));
     }
     if let Some(agent) = parts.headers.get(header::USER_AGENT).and_then(|h| h.to_str().ok()) {
         span.set_attribute(KeyValue::new("user_agent.original", agent.to_owned()));
@@ -176,6 +233,25 @@ fn set_request_attributes(span: &mut BoxedSpan, method: &str, parts: &Parts, scr
     if let Some(peer) = script.remote_addr {
         span.set_attribute(KeyValue::new("client.address", peer.ip().to_string()));
     }
+}
+
+/// `query` with the values of the parameters of `redacted` replaced with `REDACTED`. A name is
+/// compared as it is sent, without its percent-decoding.
+fn redact_query(query: &str, redacted: &[String]) -> String {
+    let mut out = String::with_capacity(query.len());
+    for (i, pair) in query.split('&').enumerate() {
+        if i > 0 {
+            out.push('&');
+        }
+        match pair.split_once('=') {
+            Some((name, _)) if redacted.iter().any(|r| r == name) => {
+                out.push_str(name);
+                out.push_str("=REDACTED");
+            }
+            _ => out.push_str(pair),
+        }
+    }
+    out
 }
 
 /// The parent of the span of a request: the span of the program the service is called in, or
@@ -211,6 +287,16 @@ mod tests {
     use super::*;
 
     const CLIENT_TRACE: &str = "0af7651916cd43dd8448eb211c80319c";
+
+    #[test]
+    fn the_values_of_the_redacted_parameters_are_not_in_the_query() {
+        let redacted = ["key".to_owned(), "sig".to_owned()];
+        assert_eq!(
+            redact_query("key=secret&page=2&sig=abc&key=other&keys=1&flag", &redacted),
+            "key=REDACTED&page=2&sig=REDACTED&key=REDACTED&keys=1&flag"
+        );
+        assert_eq!(redact_query("page=2", &redacted), "page=2");
+    }
 
     #[test]
     fn the_span_of_the_program_comes_before_the_one_of_the_client() {

@@ -168,6 +168,15 @@ impl PoolBuilder {
         self
     }
 
+    /// Samples the stacks of the requests for the profiler of Sentry (`otel` feature): each worker
+    /// process exports its samples with [`profile::install`](crate::otel::profile::install), to the
+    /// project of `SENTRY_DSN`. With PHP threads, call it in this process.
+    #[cfg(feature = "otel")]
+    pub fn profile(mut self) -> Self {
+        self.engine.profile = true;
+        self
+    }
+
     /// Exports the logs of the worker processes with OTLP (`otel` feature): each one installs the
     /// exporter of [`otel::install_logs`](crate::otel::install_logs), and its subscriber needs
     /// [`otel::log_layer`](crate::otel::log_layer). PHP threads log through the subscriber of
