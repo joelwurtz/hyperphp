@@ -884,6 +884,72 @@ fn metric(port: u16, name: &str) -> f64 {
 }
 
 #[test]
+fn health_and_readiness() {
+    for mode in modes() {
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let address = format!("127.0.0.1:{port}");
+        let server = Server::start(mode, &["--workers", "2", "--metrics-listen", &address]);
+        let get = |path: &str| client().get(format!("http://{address}{path}")).send().unwrap();
+
+        let health = get("/healthz");
+        assert_eq!(health.status(), 200, "{mode}");
+        assert_eq!(health.text().unwrap(), "ok\n");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let ready = loop {
+            let response = get("/ready");
+            let status = response.status();
+            let ready: serde_json::Value = response.json().unwrap();
+            if ready["ready"] == 2 || Instant::now() > deadline {
+                break (status, ready);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(ready.0, 200, "{mode}: {}", ready.1);
+        assert_eq!(ready.1["workers"], 2, "{mode}");
+        assert_eq!(ready.1["stopping"], false, "{mode}");
+        assert_eq!(metric(port, "hyperphp_workers_ready"), 2.0, "{mode}");
+        drop(server);
+    }
+}
+
+#[test]
+fn max_memory_replaces_the_workers() {
+    for mode in modes() {
+        // The worker script starts again once it keeps more than 6 MiB.
+        let mut args = worker_args("1");
+        args.extend(["--max-memory", "6M"]);
+        let server = Server::start(mode, &args);
+        let leaks = (0..12).map(|_| server.json("/leak")).collect::<Vec<_>>();
+        let boots = leaks
+            .iter()
+            .map(|leak| leak["boot"].clone())
+            .collect::<std::collections::HashSet<_>>();
+        assert!(boots.len() >= 2, "{mode}: {leaks:?}");
+        assert!(
+            leaks.iter().all(|leak| leak["count"].as_u64().unwrap() <= 6),
+            "{mode}: {leaks:?}"
+        );
+        assert!(server.log().contains("max_memory"), "{}", server.log());
+        drop(server);
+
+        // Below, the script keeps serving.
+        let mut args = worker_args("1");
+        args.extend(["--max-memory", "512M"]);
+        let server = Server::start(mode, &args);
+        let leaks = (0..12).map(|_| server.json("/leak")).collect::<Vec<_>>();
+        assert_eq!(leaks[11]["count"], 12, "{mode}: {leaks:?}");
+    }
+
+    // A worker process above its private memory is replaced after its request.
+    let server = Server::start("process", &["--workers", "1", "--max-memory", "1M"]);
+    let pids = (0..3)
+        .map(|_| server.json("/info.php")["pid"].as_u64().unwrap())
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(pids.len(), 3, "{pids:?}");
+}
+
+#[test]
 fn prometheus_metrics() {
     for mode in modes() {
         let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();

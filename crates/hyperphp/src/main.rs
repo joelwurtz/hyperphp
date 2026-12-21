@@ -198,6 +198,7 @@ fn main() -> ExitCode {
         Some(config.fallback.clone()),
         worker,
     );
+    let stopping = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut php = PhpLayer::new(pool.clone(), routes)
         .body_buffer_size(usize::try_from(config.body_buffer_size.0).unwrap_or(usize::MAX))
         .queue_timeout(config.queue_timeout);
@@ -208,7 +209,11 @@ fn main() -> ExitCode {
         let mut registry = prometheus_client::registry::Registry::default();
         metrics::register_info(&mut registry, mode_name(mode));
         php = php.metrics(hyperphp_tower::metrics::PhpMetrics::new(&mut registry, &pool));
-        if let Err(err) = metrics::serve(listener, registry) {
+        let health = metrics::Health {
+            pool: pool.clone(),
+            stopping: stopping.clone(),
+        };
+        if let Err(err) = metrics::serve(listener, registry, health) {
             tracing::error!("cannot serve the metrics: {err}");
             pool.shutdown(Duration::ZERO);
             return ExitCode::FAILURE;
@@ -277,6 +282,7 @@ fn main() -> ExitCode {
     }
 
     tracing::info!("stopping");
+    stopping.store(true, std::sync::atomic::Ordering::Relaxed);
     shutdown.cancel();
     // The PHP workers stop once the HTTP threads stopped sending them requests.
     server.join();
@@ -305,6 +311,9 @@ fn start_pool(config: &Config, root: &std::path::Path, mode: PoolMode) -> Result
         .attached_threads(config.io_threads())
         .queue_size(config.queue_size)
         .max_requests(config.max_requests);
+    if let Some(max_memory) = config.max_memory {
+        pool = pool.max_memory(max_memory.0);
+    }
     if let Some(path) = &config.php_ini {
         pool = pool.php_ini(path);
     }

@@ -44,6 +44,9 @@ const MIN_WORKER_LIFETIME: Duration = Duration::from_secs(1);
 pub struct WorkerOptions {
     /// The worker script, in worker mode.
     pub script: Option<WorkerScript>,
+    /// The worker script starts again when the memory PHP uses (`memory_get_usage()`) is above
+    /// this after a request, in bytes.
+    pub max_memory: Option<u64>,
 }
 
 /// A worker script: started once per worker, it serves the requests in a loop with
@@ -82,6 +85,8 @@ pub struct PoolStats {
     pub busy: usize,
     /// Requests waiting for a worker.
     pub queued: usize,
+    /// Workers that started and wait for requests or run one: their worker script booted.
+    pub ready: usize,
 }
 
 /// Where a worker takes its requests.
@@ -126,7 +131,7 @@ pub fn work(jobs: &Arc<dyn JobSource>, options: &WorkerOptions) {
     crate::signals::unblock_php_timers();
 
     if let Some(script) = &options.script {
-        run_worker(jobs, script);
+        run_worker(jobs, script, options.max_memory);
     } else {
         while let Some(context) = jobs.recv() {
             run_request(context);
@@ -272,6 +277,9 @@ struct WorkerState {
     boot_ini: Option<Vec<(Vec<u8>, Vec<u8>)>>,
     /// The queue closed: the server stops.
     closed: bool,
+    max_memory: Option<u64>,
+    /// The script used more than `max_memory`: it starts again.
+    recycled: bool,
 }
 
 thread_local! {
@@ -282,13 +290,13 @@ thread_local! {
 }
 
 /// Runs the worker script, and starts it again when it ends, until the queue closes.
-fn run_worker(jobs: &Arc<dyn JobSource>, script: &WorkerScript) {
+fn run_worker(jobs: &Arc<dyn JobSource>, script: &WorkerScript, max_memory: Option<u64>) {
     lifecycle::set_worker_thread(true);
-    run_worker_script(jobs, script);
+    run_worker_script(jobs, script, max_memory);
     lifecycle::set_worker_thread(false);
 }
 
-fn run_worker_script(jobs: &Arc<dyn JobSource>, script: &WorkerScript) {
+fn run_worker_script(jobs: &Arc<dyn JobSource>, script: &WorkerScript, max_memory: Option<u64>) {
     loop {
         let started_at = Instant::now();
         let mut state = Box::new(WorkerState {
@@ -299,6 +307,8 @@ fn run_worker_script(jobs: &Arc<dyn JobSource>, script: &WorkerScript) {
             served: 0,
             boot_ini: None,
             closed: false,
+            max_memory,
+            recycled: false,
         });
 
         // SAFETY: the boot context lives in `state` until the SAPI deactivates for it, in
@@ -340,7 +350,9 @@ fn run_worker_script(jobs: &Arc<dyn JobSource>, script: &WorkerScript) {
             return;
         }
 
-        tracing::warn!("the worker script stopped, starting it again");
+        if !state.recycled {
+            tracing::warn!("the worker script stopped, starting it again");
+        }
         if state.served == 0 && started_at.elapsed() < MIN_WORKER_LIFETIME {
             let restart_at = Instant::now() + MIN_WORKER_LIFETIME;
             while Instant::now() < restart_at {
@@ -511,6 +523,26 @@ pub fn handle_request(handler: &ZendCallable) -> bool {
         // Waiting is not running: the time limit only covers the requests.
         // SAFETY: the worker script runs on this thread.
         unsafe { zend_unset_timeout() };
+
+        if state.served > 0
+            && let Some(max) = state.max_memory
+        {
+            // SAFETY: the worker script runs on this thread, between two requests.
+            let used = unsafe { ext_php_rs::ffi::zend_memory_usage(false) } as u64;
+            if used > max {
+                tracing::info!(
+                    "the worker script uses {} MiB after {} requests, above the {} MiB of max_memory: starting it again",
+                    used >> 20,
+                    state.served,
+                    max >> 20
+                );
+                state.recycled = true;
+                // SAFETY: the worker script runs on this thread, between two requests.
+                unsafe { start_idle(&mut state) };
+                WORKER.set(Some(state));
+                return false;
+            }
+        }
 
         let Some(context) = state.jobs.recv() else {
             state.closed = true;

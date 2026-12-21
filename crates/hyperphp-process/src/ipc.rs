@@ -403,6 +403,7 @@ pub fn encode_zygote_config(config: &ZygoteConfig) -> Vec<u8> {
         None => e.u8(0),
     }
     e.0.extend_from_slice(&config.max_requests.to_le_bytes());
+    e.0.extend_from_slice(&config.options.max_memory.unwrap_or(0).to_le_bytes());
     e.u8(u8::from(config.export_logs));
     e.0
 }
@@ -446,6 +447,7 @@ pub fn decode_zygote_config(data: &[u8]) -> io::Result<ZygoteConfig> {
         }
     };
     let max_requests = u64::from_le_bytes(d.array()?);
+    let max_memory = Some(u64::from_le_bytes(d.array()?)).filter(|&max| max > 0);
     let export_logs = d.u8()? != 0;
 
     Ok(ZygoteConfig {
@@ -457,7 +459,7 @@ pub fn decode_zygote_config(data: &[u8]) -> io::Result<ZygoteConfig> {
             profile,
             routes,
         },
-        options: WorkerOptions { script },
+        options: WorkerOptions { script, max_memory },
         max_requests,
         export_logs,
     })

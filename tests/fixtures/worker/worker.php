@@ -89,6 +89,11 @@ $handler = static function () use (&$count, $boot): void {
         case '/memory':
             echo memory_get_usage();
             break;
+        case '/leak':
+            // Kept by the script, as a cache that grows.
+            $GLOBALS['leak'][] = str_repeat('x', 1024 * 1024);
+            echo json_encode(['boot' => $boot, 'count' => $count]);
+            break;
         case '/finish':
             echo 'sent';
             fastcgi_finish_request();

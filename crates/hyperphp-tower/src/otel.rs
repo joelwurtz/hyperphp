@@ -20,8 +20,8 @@
 //!   `http.route` when the application gave one, and `error.type` for a 5xx;
 //! - `http.server.active_requests`: the requests not answered yet, by method and scheme;
 //! - `hyperphp.queue.duration`: the wait for a worker;
-//! - `hyperphp.workers`, `hyperphp.workers.busy`, `hyperphp.queue.length`: the pool, at each
-//!   export.
+//! - `hyperphp.workers`, `hyperphp.workers.ready`, `hyperphp.workers.busy`,
+//!   `hyperphp.queue.length`: the pool, at each export.
 
 use std::{
     sync::Arc,
@@ -221,7 +221,7 @@ pub(crate) struct Meters {
     queue: Histogram<f64>,
     active: UpDownCounter<i64>,
     /// Read at each export, as long as the meter provider lives.
-    _pool: [ObservableGauge<u64>; 3],
+    _pool: [ObservableGauge<u64>; 4],
 }
 
 impl Meters {
@@ -258,6 +258,12 @@ impl Meters {
                 .build(),
             _pool: [
                 gauge("hyperphp.workers", "{worker}", "PHP workers.", |stats| stats.workers),
+                gauge(
+                    "hyperphp.workers.ready",
+                    "{worker}",
+                    "PHP workers started, their worker script booted.",
+                    |stats| stats.ready,
+                ),
                 gauge(
                     "hyperphp.workers.busy",
                     "{worker}",

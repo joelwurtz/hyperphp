@@ -40,8 +40,8 @@ struct StatusLabel {
 /// - `hyperphp_php_request_duration_seconds`: from the request to the end of its response;
 /// - `hyperphp_php_queue_time_seconds`: the wait for a worker;
 /// - `hyperphp_php_requests_in_flight`: the requests not answered yet;
-/// - `hyperphp_workers`, `hyperphp_workers_busy`, `hyperphp_queue_length`: the pool, when the
-///   metrics are read.
+/// - `hyperphp_workers`, `hyperphp_workers_ready`, `hyperphp_workers_busy`,
+///   `hyperphp_queue_length`: the pool, when the metrics are read.
 #[derive(Debug)]
 pub struct PhpMetrics {
     requests: Family<StatusLabel, Counter>,
@@ -139,6 +139,11 @@ impl Collector for PoolCollector {
         let stats = self.0.stats();
         for (name, help, value) in [
             ("workers", "PHP workers.", stats.workers),
+            (
+                "workers_ready",
+                "PHP workers started, their worker script booted.",
+                stats.ready,
+            ),
             ("workers_busy", "PHP workers running a request.", stats.busy),
             ("queue_length", "PHP requests waiting for a worker.", stats.queued),
         ] {

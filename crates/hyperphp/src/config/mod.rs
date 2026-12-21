@@ -61,6 +61,12 @@ pub struct Config {
     #[arg(long, default_value_t = 0)]
     pub max_requests: u64,
 
+    /// A PHP worker above this memory after a request is replaced: a worker process above this
+    /// private memory (Linux), and in worker mode the worker script, started again, when PHP uses
+    /// more (`memory_get_usage()`).
+    #[arg(long, value_name = "SIZE")]
+    pub max_memory: Option<ByteSize>,
+
     /// Requests waiting for a PHP worker. Above, requests wait for a slot in the queue.
     #[arg(long, default_value_t = 1024)]
     pub queue_size: usize,
@@ -291,6 +297,7 @@ impl Config {
 
         take!(workers, file.workers.count.map(Some));
         take!(max_requests, file.workers.max_requests);
+        take!(max_memory, file.workers.max_memory.map(Some));
         take!(queue_size, file.queue.size);
         take!(queue_timeout, file.queue.timeout);
         take!(io_threads, file.http.threads.map(Some));

@@ -65,6 +65,7 @@ pub struct PoolBuilder {
     engine: EngineConfig,
     worker: Option<(PathBuf, PathBuf)>,
     max_requests: u64,
+    max_memory: Option<u64>,
     io_threads: usize,
     attached_threads: usize,
     queue_size: usize,
@@ -80,6 +81,7 @@ impl Default for PoolBuilder {
             engine: EngineConfig::default(),
             worker: None,
             max_requests: 0,
+            max_memory: None,
             io_threads: cpus.div_ceil(4),
             attached_threads: 0,
             queue_size: 1024,
@@ -133,6 +135,14 @@ impl PoolBuilder {
         self
     }
 
+    /// A worker above `bytes` of memory after a request is replaced: a worker process when its
+    /// private memory (resident, without the shared pages, Linux only) is above, and in worker
+    /// mode the worker script, started again, when the memory PHP uses (`memory_get_usage()`) is.
+    pub fn max_memory(mut self, bytes: u64) -> Self {
+        self.max_memory = Some(bytes);
+        self
+    }
+
     /// Threads relaying the requests to the worker processes. Defaults to a quarter of the CPUs.
     /// 0 with attached threads: they relay every request.
     pub fn io_threads(mut self, io_threads: usize) -> Self {
@@ -164,7 +174,10 @@ impl PoolBuilder {
             }
             None => None,
         };
-        Ok(WorkerOptions { script })
+        Ok(WorkerOptions {
+            script,
+            max_memory: self.max_memory,
+        })
     }
 
     /// Records the OpenTelemetry traces of the requests (`otel` feature): a [`PhpLayer`](crate::PhpLayer)

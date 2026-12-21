@@ -1,6 +1,14 @@
-//! The Prometheus metrics, served on their own address by a thread of their own.
+//! The Prometheus metrics, served on their own address by a thread of their own, with the health
+//! of the server: `/healthz` while it runs, `/ready` while it has workers ready for requests.
 
-use std::{convert::Infallible, io, sync::Arc};
+use std::{
+    convert::Infallible,
+    io,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode, header};
@@ -32,9 +40,16 @@ pub fn register_info(registry: &mut Registry, mode: &'static str) {
     registry.register("hyperphp_info", "The version of hyperphp and its mode", info);
 }
 
-/// Serves `registry` on `GET /metrics`, until the process exits.
-pub fn serve(listener: Listener, registry: Registry) -> io::Result<()> {
+/// What `/ready` reads: the workers of the pool, and whether the server stops.
+pub struct Health {
+    pub pool: hyperphp_tower::Pool,
+    pub stopping: Arc<AtomicBool>,
+}
+
+/// Serves `registry` on `GET /metrics`, and the health, until the process exits.
+pub fn serve(listener: Listener, registry: Registry, health: Health) -> io::Result<()> {
     let registry = Arc::new(registry);
+    let health = Arc::new(health);
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
 
     std::thread::Builder::new().name("metrics".into()).spawn(move || {
@@ -52,10 +67,10 @@ pub fn serve(listener: Listener, registry: Registry) -> io::Result<()> {
                         continue;
                     }
                 };
-                let registry = registry.clone();
+                let (registry, health) = (registry.clone(), health.clone());
                 tokio::spawn(async move {
                     let service = service_fn(move |request| {
-                        let response = respond(&registry, &request);
+                        let response = respond(&registry, &health, &request);
                         async move { Ok::<_, Infallible>(response) }
                     });
                     let _ = http1::Builder::new().serve_connection(io, service).await;
@@ -66,12 +81,32 @@ pub fn serve(listener: Listener, registry: Registry) -> io::Result<()> {
     Ok(())
 }
 
-fn respond(registry: &Registry, request: &Request<Incoming>) -> Response<Full<Bytes>> {
-    if request.uri().path() != "/metrics" {
-        return status(StatusCode::NOT_FOUND);
-    }
+fn respond(registry: &Registry, health: &Health, request: &Request<Incoming>) -> Response<Full<Bytes>> {
     if request.method() != Method::GET && request.method() != Method::HEAD {
         return status(StatusCode::METHOD_NOT_ALLOWED);
+    }
+    match request.uri().path() {
+        "/metrics" => {}
+        "/healthz" => return text(StatusCode::OK, "ok\n".into()),
+        "/ready" => {
+            let stats = health.pool.stats();
+            let stopping = health.stopping.load(Ordering::Relaxed);
+            let code = match stats.ready > 0 && !stopping {
+                true => StatusCode::OK,
+                false => StatusCode::SERVICE_UNAVAILABLE,
+            };
+            let body = format!(
+                "{{\"ready\":{},\"workers\":{},\"busy\":{},\"queued\":{},\"stopping\":{stopping}}}\n",
+                stats.ready, stats.workers, stats.busy, stats.queued
+            );
+            let mut response = text(code, body);
+            response.headers_mut().insert(
+                header::CONTENT_TYPE,
+                header::HeaderValue::from_static("application/json"),
+            );
+            return response;
+        }
+        _ => return status(StatusCode::NOT_FOUND),
     }
 
     let mut body = String::new();
@@ -82,6 +117,16 @@ fn respond(registry: &Registry, request: &Request<Incoming>) -> Response<Full<By
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         header::HeaderValue::from_static("application/openmetrics-text; version=1.0.0; charset=utf-8"),
+    );
+    response
+}
+
+fn text(status: StatusCode, body: String) -> Response<Full<Bytes>> {
+    let mut response = Response::new(Full::new(Bytes::from(body)));
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("text/plain; charset=utf-8"),
     );
     response
 }

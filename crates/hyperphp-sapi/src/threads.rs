@@ -43,18 +43,23 @@ impl ThreadPool {
         let queue = Arc::new(Queue {
             jobs: queue,
             busy: AtomicUsize::new(0),
+            ready: AtomicUsize::new(0),
         });
         let options = Arc::new(options);
         let workers = workers.max(1);
 
         let threads = (0..workers)
             .map(|id| {
+                let counters = queue.clone();
                 let queue: Arc<dyn JobSource> = queue.clone();
                 let options = options.clone();
 
                 std::thread::Builder::new().name(format!("php-{id}")).spawn(move || {
                     let _thread = PhpThreadGuard::new();
                     worker::work(&queue, &options);
+                    if READY.get() {
+                        counters.ready.fetch_sub(1, Ordering::Relaxed);
+                    }
                 })
             })
             .collect::<std::io::Result<Vec<_>>>();
@@ -87,6 +92,7 @@ impl ThreadPool {
             workers: self.workers,
             busy: self.queue.busy.load(Ordering::Relaxed),
             queued: self.queue.jobs.len(),
+            ready: self.queue.ready.load(Ordering::Relaxed),
         }
     }
 
@@ -103,19 +109,26 @@ impl ThreadPool {
     }
 }
 
-/// The queue of the PHP threads, which counts the threads that run a request.
+/// The queue of the PHP threads, which counts the threads that run a request, and the ones that
+/// waited for one.
 struct Queue {
     jobs: flume::Receiver<Job>,
     busy: AtomicUsize,
+    ready: AtomicUsize,
 }
 
 thread_local! {
     /// This PHP thread took a request and did not ask for the next one yet.
     static BUSY: Cell<bool> = const { Cell::new(false) };
+    /// This PHP thread asked for a request: it started, and its worker script booted.
+    static READY: Cell<bool> = const { Cell::new(false) };
 }
 
 impl JobSource for Queue {
     fn recv(&self) -> Option<Box<Context>> {
+        if !READY.replace(true) {
+            self.ready.fetch_add(1, Ordering::Relaxed);
+        }
         if BUSY.replace(false) {
             self.busy.fetch_sub(1, Ordering::Relaxed);
         }

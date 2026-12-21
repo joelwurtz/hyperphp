@@ -84,6 +84,7 @@ impl Scalar {
 pub struct Workers {
     pub count: Option<usize>,
     pub max_requests: Option<u64>,
+    pub max_memory: Option<ByteSize>,
 }
 
 #[derive(Debug, Default, Deserialize)]

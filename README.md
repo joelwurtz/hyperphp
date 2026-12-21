@@ -68,7 +68,9 @@ queue: ring of requests in shared memory + pipe ──▶ a free worker reads a 
   opcache memory. The master runs threads, so it starts the zygote by running its own binary
   again.
 - The master replaces a worker that exits: the request it ran ends with a 500. It also replaces a
-  worker after `--max-requests N` requests. `SIGHUP` starts a new zygote, which reads the php.ini
+  worker after `--max-requests N` requests, and a worker whose private memory (resident, without
+  the pages shared with the other processes, as the opcache: Linux only) is above
+  `--max-memory SIZE` after a request. `SIGHUP` starts a new zygote, which reads the php.ini
   again, and replaces every worker once the requests queued before are served.
 
 All modes stop gracefully on `SIGTERM`, `SIGINT` or `SIGQUIT`: the requests in flight finish.
@@ -95,7 +97,8 @@ while (hyperphp_handle_request($handler)) {
 ```
 
 - `hyperphp_handle_request()` waits for a request, runs the handler and sends the response. It
-  returns `false` when the server stops. The waiting time does not count in `max_execution_time`.
+  returns `false` when the server stops, or when the script uses more than `--max-memory`
+  (`memory_get_usage()`) after a request: the script ends, and starts again. The waiting time does not count in `max_execution_time`.
 - The request ends as soon as the handler returns: its response is sent, its session written and
   closed, its body and uploaded files freed, its superglobals emptied. The next one starts fresh:
   headers, status, output buffers (`output_buffering`, `X-Powered-By`), superglobals, session,
@@ -159,7 +162,8 @@ while (hyperphp_handle_request($handler)) {
 
 ```
 hyperphp [ROOT] [--config FILE | --no-config] [--listen ADDR]... [--mode auto|threads|process]
-         [--workers N] [--io-threads N] [--max-requests N] [--queue-size N] [--queue-timeout 30s]
+         [--workers N] [--io-threads N] [--max-requests N] [--max-memory SIZE] [--queue-size N]
+         [--queue-timeout 30s]
          [--body-buffer-size 1M] [--header-read-timeout 10s] [--trusted-proxy NETWORK]...
          [--access-log OUTPUT] [--compress] [--fallback index.php]
          [--index index.php] [--worker script.php] [-c php.ini | -n] [-d name=value]...
@@ -206,6 +210,7 @@ php:
 workers:
   count: 16                      # --workers
   max_requests: 1000
+  max_memory: 256M               # --max-memory
 
 queue:
   size: 1024
@@ -224,7 +229,7 @@ http:
     x_forwarded_host: false
 
 metrics:
-  listen: 127.0.0.1:9100         # --metrics-listen
+  listen: 127.0.0.1:9100         # --metrics-listen: /metrics, /healthz, /ready
 
 telemetry:
   trace:                         # or `trace: true`
@@ -259,8 +264,17 @@ debug: false
 | `hyperphp_php_queue_time_seconds` | How long a request waited for a free worker (histogram). |
 | `hyperphp_php_requests_in_flight` | PHP requests not answered yet. |
 | `hyperphp_workers`, `hyperphp_workers_busy` | The PHP workers, and the ones running a request. |
+| `hyperphp_workers_ready` | The PHP workers that started and asked for a request: their worker script booted. |
 | `hyperphp_queue_length` | Requests waiting for a worker. |
 | `hyperphp_info{version, mode}` | Always 1. |
+
+The same address serves the health of the server, for a load balancer or Kubernetes:
+
+- `/healthz`: 200 while the server runs (liveness);
+- `/ready`: 200 while at least one PHP worker is ready for requests and the server does not stop,
+  503 otherwise (readiness), with the workers in JSON:
+  `{"ready":16,"workers":16,"busy":3,"queued":0,"stopping":false}`. A worker is ready once it
+  asked for its first request: in worker mode, once its script booted.
 
 The worker measures the queue time with the monotonic clock of the machine, the same in every
 process. A request whose client goes away before its response counts in no total.
@@ -277,6 +291,7 @@ conventions of OpenTelemetry for HTTP:
 | `http.server.active_requests` | PHP requests not answered yet, by method and scheme. |
 | `hyperphp.queue.duration` | How long a request waited for a free worker (histogram). |
 | `hyperphp.workers`, `hyperphp.workers.busy` | The PHP workers, and the ones running a request. |
+| `hyperphp.workers.ready` | The PHP workers that started and asked for a request. |
 | `hyperphp.queue.length` | Requests waiting for a worker. |
 
 The route is the one of the traces (below): Symfony's, or the one of `hyperphp_set_route()`, so

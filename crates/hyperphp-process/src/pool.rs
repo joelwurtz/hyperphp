@@ -297,6 +297,8 @@ pub struct ProcessPool {
     wake: OwnedFd,
     reload: AtomicBool,
     stopping: AtomicBool,
+    /// Workers that asked for a request: they started, and their worker script booted.
+    ready: AtomicUsize,
     stop_timeout: Mutex<Duration>,
     monitor: Mutex<Option<JoinHandle<()>>>,
     threads: Mutex<Vec<(JoinHandle<()>, tokio::sync::oneshot::Sender<()>)>>,
@@ -369,6 +371,7 @@ impl ProcessPool {
             wake,
             reload: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
+            ready: AtomicUsize::new(0),
             stop_timeout: Mutex::new(Duration::ZERO),
             monitor: Mutex::new(None),
             threads: Mutex::new(Vec::new()),
@@ -432,6 +435,7 @@ impl ProcessPool {
             workers: self.workers,
             busy,
             queued,
+            ready: self.ready.load(Ordering::Relaxed),
         }
     }
 
@@ -505,8 +509,10 @@ impl ProcessPool {
     fn run_monitor(self: Arc<Self>, mut zygote: Zygote, wake: &OwnedFd, target: usize) {
         struct Live {
             generation: u64,
-            /// Closed by the kernel when the worker exits.
+            /// The worker writes a byte when it asks for its first request. Closed by the kernel
+            /// when the worker exits.
             control: UnixStream,
+            ready: bool,
         }
 
         let mut live: Vec<Live> = Vec::new();
@@ -521,6 +527,7 @@ impl ProcessPool {
                         Ok(control) => live.push(Live {
                             generation: queue.generation,
                             control,
+                            ready: false,
                         }),
                         Err(err) => {
                             tracing::error!("cannot start a worker process: {err}");
@@ -539,19 +546,38 @@ impl ProcessPool {
                 continue;
             }
 
-            let exited = fds
+            let woken = fds
                 .iter()
                 .map(|fd| fd.revents().is_some_and(|r| !r.is_empty()))
                 .collect::<Vec<_>>();
             drop(fds);
 
             let mut index = 0;
-            live.retain(|_| {
+            live.retain_mut(|worker| {
                 index += 1;
-                !exited[index]
+                if !woken[index] {
+                    return true;
+                }
+                let mut byte = [0; 1];
+                match io::Read::read(&mut worker.control, &mut byte) {
+                    Ok(1..) if !worker.ready => {
+                        worker.ready = true;
+                        self.ready.fetch_add(1, Ordering::Relaxed);
+                        true
+                    }
+                    Ok(1..) => true,
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => true,
+                    // Exited.
+                    _ => {
+                        if worker.ready {
+                            self.ready.fetch_sub(1, Ordering::Relaxed);
+                        }
+                        false
+                    }
+                }
             });
 
-            if !exited[0] {
+            if !woken[0] {
                 continue;
             }
             let mut bytes = [0; 64];
@@ -1046,13 +1072,17 @@ pub struct WorkerJobs {
     control: OwnedFd,
     link: Arc<Mutex<WorkerLink>>,
     max_requests: u64,
+    /// Above this private memory after a request, the worker stops to be replaced.
+    max_memory: Option<u64>,
     served: AtomicU64,
+    /// The master knows this worker asked for a request.
+    announced: AtomicBool,
 }
 
 impl WorkerJobs {
     /// `fds`: the table, the requests, the ring, the pipe, the control socket, then a socket per
     /// IO thread.
-    pub fn new(params: &[u8], fds: Vec<OwnedFd>, max_requests: u64) -> io::Result<Self> {
+    pub fn new(params: &[u8], fds: Vec<OwnedFd>, max_requests: u64, max_memory: Option<u64>) -> io::Result<Self> {
         let id = u32::from_le_bytes(
             params
                 .get(..4)
@@ -1084,7 +1114,9 @@ impl WorkerJobs {
                 open: false,
             })),
             max_requests,
+            max_memory,
             served: AtomicU64::new(0),
+            announced: AtomicBool::new(false),
         })
     }
 }
@@ -1093,8 +1125,25 @@ impl JobSource for WorkerJobs {
     /// The next request, `None` once this worker stops.
     fn recv(&self) -> Option<Box<Context>> {
         loop {
-            if self.max_requests > 0 && self.served.load(Ordering::Relaxed) >= self.max_requests {
+            let served = self.served.load(Ordering::Relaxed);
+            if self.max_requests > 0 && served >= self.max_requests {
                 return None;
+            }
+            if served > 0
+                && let Some(max) = self.max_memory
+                && let Some(used) = private_memory()
+                && used > max
+            {
+                tracing::info!(
+                    "the worker process uses {} MiB after {served} requests, above the {} MiB of max_memory: replacing it",
+                    used >> 20,
+                    max >> 20
+                );
+                return None;
+            }
+            if !self.announced.swap(true, Ordering::Relaxed) {
+                // SAFETY: writes one byte from a valid buffer. The master reads it.
+                unsafe { libc::write(self.control.as_raw_fd(), [1u8].as_ptr().cast(), 1) };
             }
 
             let mut token = [0; 1];
@@ -1164,6 +1213,17 @@ impl JobSource for WorkerJobs {
         let mut fds = [PollFd::new(self.control.as_fd(), PollFlags::POLLIN)];
         poll(&mut fds, PollTimeout::ZERO).is_ok_and(|_| fds[0].revents().is_some_and(|r| !r.is_empty()))
     }
+}
+
+/// The memory of this process that is its own: resident, without the pages shared with the other
+/// processes, as the opcache. Linux only.
+fn private_memory() -> Option<u64> {
+    let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+    let mut fields = statm.split_whitespace().skip(1).map(|f| f.parse::<u64>().ok());
+    let (resident, shared) = (fields.next()??, fields.next()??);
+    // SAFETY: `sysconf` has no precondition.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+    Some(resident.saturating_sub(shared) * page)
 }
 
 impl WorkerJobs {
