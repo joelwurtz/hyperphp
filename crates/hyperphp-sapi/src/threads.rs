@@ -44,7 +44,9 @@ impl Shared {
         let options = self.options.clone();
 
         let thread = std::thread::Builder::new().name(format!("php-{id}")).spawn(move || {
-            let _thread = PhpThreadGuard::new();
+            // SAFETY: the engine started before the pool spawns a thread, and `shutdown` joins the
+            // threads before it stops the engine.
+            let _thread = unsafe { PhpThreadGuard::new() };
             worker::work(&queue, &options);
             if READY.get() {
                 counters.ready.fetch_sub(1, Ordering::Relaxed);

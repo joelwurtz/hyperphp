@@ -412,7 +412,5 @@ fn argument(execute_data: &ExecuteData, n: usize) -> Option<&Zval> {
 
 /// A property of `object`, by its name in its property table (`\0*\0name` for a protected one).
 fn property<'a>(object: &'a ZendObject, name: &str) -> Option<&'a Zval> {
-    let value = object.get_properties().ok()?.get(name)?;
-    // Declared properties are pointers to the slots of the object.
-    Some(value.indirect().unwrap_or(value).dereference())
+    Some(object.get_properties().ok()?.get(name)?.dereference())
 }
