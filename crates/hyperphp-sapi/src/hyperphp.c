@@ -50,7 +50,9 @@ bool hyperphp_session_reset(void) {
   }
 
   if (PS(session_status) == php_session_active) {
-    php_session_flush(1);
+    /* A fatal error of the save handler must not leave the session to the next request. */
+    zend_try { php_session_flush(1); }
+    zend_end_try();
   }
 
   if (!Z_ISUNDEF(PS(http_session_vars))) {
@@ -91,6 +93,51 @@ bool hyperphp_session_reset(void) {
 #else
   return false;
 #endif
+}
+
+/* Lets the INI entry session.save_handler be set to "user", which only session_set_save_handler()
+ * can do otherwise: to put back the save handler the worker script set. */
+void hyperphp_session_allow_user_handler(bool allow) {
+#ifdef HAVE_PHP_SESSION
+  PS(set_handler) = allow;
+#endif
+}
+
+/* The index the next register_shutdown_function() gets. */
+zend_long hyperphp_shutdown_functions_next(void) {
+  HashTable *functions = BG(user_shutdown_function_names);
+  return functions && functions->nNextFreeElement > 0 ? functions->nNextFreeElement : 0;
+}
+
+/* Runs and frees the shutdown functions registered from the index `first`, as the end of a request
+ * does. The ones before stay, for the end of the script. */
+void hyperphp_shutdown_functions_run(zend_long first) {
+  HashTable *functions = BG(user_shutdown_function_names);
+  zend_long next = hyperphp_shutdown_functions_next();
+  if (first >= next) {
+    return;
+  }
+
+  HashTable *ended;
+  dtor_func_t dtor = functions->pDestructor;
+  ALLOC_HASHTABLE(ended);
+  zend_hash_init(ended, 0, NULL, dtor, 0);
+  /* Moved: the destructor frees them with their new table. */
+  functions->pDestructor = NULL;
+  for (zend_long index = first; index < next; index++) {
+    void *function = zend_hash_index_find_ptr(functions, index);
+    if (function) {
+      zend_hash_next_index_insert_ptr(ended, function);
+      zend_hash_index_del(functions, index);
+    }
+  }
+  functions->pDestructor = dtor;
+
+  /* Both catch the fatal errors. A function can register another one, which runs too. */
+  BG(user_shutdown_function_names) = ended;
+  php_call_shutdown_functions();
+  php_free_shutdown_functions();
+  BG(user_shutdown_function_names) = functions;
 }
 
 /* php_stream_truncate_set_size() is a macro, over a function renamed in PHP 8.6. */

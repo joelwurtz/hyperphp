@@ -251,7 +251,7 @@ pub(crate) unsafe fn worker_request_shutdown() {
             if let Some(module) = module(name)
                 && let Some(shutdown) = module.request_shutdown_func
             {
-                shutdown(module.type_.into(), module.module_number);
+                let _ = try_catch(|| shutdown(module.type_.into(), module.module_number));
             }
         }
 
@@ -278,6 +278,13 @@ pub(crate) unsafe fn worker_request_shutdown() {
         // Their destructors run now, not while the next request runs.
         let _ = try_catch(|| release_super_globals());
     }
+}
+
+/// A fatal error happened since the script started, even one caught since. The script cannot go on:
+/// PHP does not run the destructors of its objects any more.
+pub(crate) fn bailed_out() -> bool {
+    // SAFETY: the compiler globals of this thread, which runs PHP.
+    unsafe { (*ext_php_rs_compiler_globals()).unclean_shutdown }
 }
 
 /// Empties the superglobals of the request.

@@ -135,11 +135,16 @@ while (hyperphp_handle_request($handler)) {
 - When the handler throws or hits a fatal error, PHP writes the error into the response, as for a
   script, and the script ends. hyperphp starts it again. A script that catches the exception goes
   on, and its next call sends the response.
+- A fatal error while the request ends (an output handler, the write of the session, a destructor)
+  also ends the script, which starts again.
+- The functions a request registers with `register_shutdown_function()` run when its handler
+  returns, before its response is sent. The ones the script registers before its first request, or
+  between two requests, run when the script ends.
 - `exit()` ends the script normally, and it starts again.
 - The worker script must exist when the server starts. A script that ends before its first request
   (an error while it boots) starts again a second later, until the server stops.
 - An INI change (`ini_set`) ends with its request. The changes the script makes before its first
-  request stay.
+  request stay, as does the save handler it sets with `session_set_save_handler()`.
 
 ## Requests and responses
 

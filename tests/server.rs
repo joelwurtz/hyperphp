@@ -2004,6 +2004,84 @@ fn worker_starts_again_after_a_failure() {
 }
 
 #[test]
+fn worker_starts_again_after_a_fatal_error_at_the_end_of_a_request() {
+    for mode in modes() {
+        // Otherwise PHP sends the head of the response, a 200, to show the error.
+        let mut args = worker_args("1");
+        args.extend(["-d", "display_errors=0"]);
+        let server = Server::start(mode, &args);
+
+        // The response is sent before the session and the superglobals end.
+        for (path, status) in [
+            ("/fatal-session", 200),
+            ("/fatal-destructor", 200),
+            ("/fatal-header", 500),
+            ("/fatal-output", 500),
+            ("/fatal-shutdown", 500),
+        ] {
+            let before = server.json("/session-id");
+            let response = server.get(path);
+            assert_eq!(response.status(), status, "{mode}: {path}");
+            if status == 200 {
+                assert_eq!(response.text().unwrap(), "sent", "{mode}: {path}");
+            }
+
+            let after = server.json("/session-id");
+            assert_eq!(after["id"], "", "{mode}: {path}: the session of another client");
+            assert_eq!(after["status"], 1, "{mode}: {path}");
+            assert_ne!(
+                after["boot"], before["boot"],
+                "{mode}: {path}: the worker started again"
+            );
+        }
+    }
+}
+
+#[test]
+fn worker_runs_the_shutdown_functions_of_a_request_at_its_end() {
+    for mode in modes() {
+        let server = Server::start(mode, &worker_args("1"));
+        let boot = server.json("/state")["boot"].clone();
+
+        for _ in 0..2 {
+            assert_eq!(
+                server.get("/shutdown").text().unwrap(),
+                "handler first nested",
+                "{mode}"
+            );
+        }
+        assert_eq!(server.json("/state")["boot"], boot, "{mode}");
+        assert!(!server.log().contains("shutdown function of the boot"), "{mode}");
+
+        let exception = server.get("/shutdown-exception");
+        assert_eq!(exception.status(), 500, "{mode}");
+        assert!(
+            exception
+                .text()
+                .unwrap()
+                .contains("Uncaught RuntimeException: in shutdown")
+        );
+        // The script ended: its own functions ran.
+        assert_ne!(server.json("/state")["boot"], boot, "{mode}");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !server.log().contains("shutdown function of the boot") {
+            assert!(Instant::now() < deadline, "{mode}: {}", server.log());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+#[test]
+fn worker_keeps_the_session_handler_of_its_boot() {
+    for mode in modes() {
+        let server = Server::start(mode, &["--workers", "1", "--worker", "../worker/session.php"]);
+        for _ in 0..3 {
+            assert_eq!(server.get("/").text().unwrap(), "user boot", "{mode}");
+        }
+    }
+}
+
+#[test]
 fn filter_input_reads_the_server_variables() {
     for mode in modes() {
         let server = Server::start(mode, &["--workers", "1"]);

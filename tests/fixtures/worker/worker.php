@@ -11,6 +11,35 @@ set_error_handler(static function (int $level, string $message): bool {
     throw new ErrorException($message, 0, $level);
 }, E_WARNING);
 
+// Runs at the end of the script, not of each request.
+register_shutdown_function(static function (): void {
+    error_log('shutdown function of the boot');
+});
+
+final class FatalSession extends SessionHandler
+{
+    public function write(string $id, string $data): bool
+    {
+        out_of_memory();
+    }
+}
+
+final class FatalDestructor
+{
+    public function __destruct()
+    {
+        out_of_memory();
+    }
+}
+
+// A fatal error, which no code can catch.
+function out_of_memory(): never
+{
+    ini_set('memory_limit', '16M');
+    str_repeat('a', 64 * 1024 * 1024);
+    exit;
+}
+
 $handler = static function () use (&$count, $boot): void {
     $count++;
 
@@ -66,6 +95,41 @@ $handler = static function () use (&$count, $boot): void {
             session_start();
             $_SESSION['n'] = ($_SESSION['n'] ?? 0) + 1;
             echo json_encode(['id' => session_id(), 'n' => $_SESSION['n']]);
+            break;
+        case '/session-id':
+            echo json_encode(['status' => session_status(), 'id' => session_id(), 'boot' => $boot]);
+            break;
+        case '/fatal-session':
+            session_set_save_handler(new FatalSession(), false);
+            session_start();
+            $_SESSION['n'] = 1;
+            echo 'sent';
+            break;
+        case '/fatal-header':
+            header_register_callback(out_of_memory(...));
+            break;
+        case '/fatal-output':
+            ob_start(static fn (string $buffer): string => out_of_memory());
+            echo 'lost';
+            break;
+        case '/fatal-destructor':
+            $_GET['object'] = new FatalDestructor();
+            echo 'sent';
+            break;
+        case '/fatal-shutdown':
+            register_shutdown_function(out_of_memory(...));
+            break;
+        case '/shutdown':
+            register_shutdown_function(static function (string $name): void {
+                echo " $name";
+                register_shutdown_function(static function (): void {
+                    echo ' nested';
+                });
+            }, 'first');
+            echo 'handler';
+            break;
+        case '/shutdown-exception':
+            register_shutdown_function(static fn () => throw new RuntimeException('in shutdown'));
             break;
         case '/fds':
             file_get_contents('php://input');

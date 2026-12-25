@@ -48,7 +48,9 @@ Breaking one of these does not always fail a test at once. Keep them in mind for
   by hand: output layers, session, superglobals, request body, uploads, `putenv()`, the modules
   in `RELOADED_MODULES`, the INI entries the request changed (`restore_ini`), and the time limit.
   Between two requests, the SAPI stays pointed at the last one, with an output layer whose
-  output is logged. A new kind of request state needs the same reset, with a test. FrankenPHP
+  output is logged. The PHP code that runs meanwhile (output handlers, session, destructors) can hit
+  a fatal error: the script must then end (`lifecycle::bailed_out`), and every other reset still
+  run. A new kind of request state needs the same reset, with a test. FrankenPHP
   (`frankenphp.c`) fixed most of these first: check it for a new one.
 - **The queue of `process` mode** (`crates/hyperphp-process/src/pool.rs`):
   - A slot of the table is `[generation: 32][worker: 24][flags: 8]`. A request goes
