@@ -8,6 +8,7 @@ use std::{
 };
 
 use notify::{EventKind, RecursiveMode, Watcher};
+use schemars::JsonSchema;
 use serde::Deserialize;
 
 /// Changes closer than this make one reload: an editor writes a file in several steps, `git
@@ -27,7 +28,7 @@ pub const DEFAULT_IGNORE: &[&str] = &[
 ];
 
 /// The `watch` section: the paths, or the paths and what to ignore in them.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WatchConfig {
     pub paths: Vec<PathBuf>,

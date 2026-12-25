@@ -1,3 +1,5 @@
+# yaml-language-server: $schema=../../config.schema.json
+
 # HTTPS and HTTP/2, with certificates of Let's Encrypt, got and renewed by the server. The names must
 # lead to this server, on port 443.
 

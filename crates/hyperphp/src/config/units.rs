@@ -1,8 +1,9 @@
 //! Durations and sizes, as the options and the configuration file write them: `30s`, `250ms`,
 //! `2m`, `1M`, `512K`.
 
-use std::{fmt, str::FromStr, time::Duration};
+use std::{borrow::Cow, fmt, str::FromStr, time::Duration};
 
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Deserializer, de};
 
 pub fn parse_duration(value: &str) -> Result<Duration, String> {
@@ -137,8 +138,57 @@ where
     String::deserialize(deserializer)?.parse().map_err(de::Error::custom)
 }
 
+/// The schema of a type read from a string or a number.
+macro_rules! text_schema {
+    ($type:ident, $name:literal, $schema:tt) => {
+        impl JsonSchema for $type {
+            fn schema_name() -> Cow<'static, str> {
+                $name.into()
+            }
+
+            fn json_schema(_: &mut SchemaGenerator) -> Schema {
+                json_schema!($schema)
+            }
+        }
+    };
+}
+
+/// The schema of the fields read with [`duration`].
+pub struct DurationSchema;
+
+text_schema!(DurationSchema, "Duration", {
+    "description": "A duration: `30s`, `250ms`, `2m`, `1h`, or a number of seconds.",
+    "type": ["string", "integer"],
+    "minimum": 0,
+    "pattern": r"^\d+(ms|s|m|h)?$|\$\{",
+});
+
+text_schema!(ByteSize, "ByteSize", {
+    "description": "A size: `512K`, `1M`, `1G`, or a number of bytes.",
+    "type": ["string", "integer"],
+    "minimum": 0,
+    "pattern": r"^\d+ *([KMGkmg][iI]?)?[bB]?$|\$\{",
+});
+
+text_schema!(WorkerCount, "WorkerCount", {
+    "description": "A number of workers, or a range they scale in: `16`, `4..32`.",
+    "anyOf": [
+        { "type": ["string", "integer"], "minimum": 1, "pattern": r"^\d+( *\.\. *\d+)?$|\$\{" },
+        {
+            "type": "object",
+            "properties": {
+                "min": { "type": "integer", "minimum": 1 },
+                "max": { "type": "integer", "minimum": 1 },
+            },
+            "required": ["min", "max"],
+            "additionalProperties": false,
+        },
+    ],
+});
+
 /// One value or a list of them.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[schemars(inline)]
 #[serde(untagged)]
 pub enum OneOrMany<T> {
     One(T),

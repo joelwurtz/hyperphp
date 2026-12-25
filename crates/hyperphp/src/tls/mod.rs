@@ -17,6 +17,7 @@ use rustls::{
     server::{ClientHello, ResolvesServerCert},
     sign::CertifiedKey,
 };
+use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::{
@@ -29,7 +30,7 @@ use crate::{
 pub const ACME_TLS_ALPN: &[u8] = b"acme-tls/1";
 
 /// An entry of `certificate.file`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FileCertificate {
     /// The private key, in PEM.

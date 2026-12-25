@@ -6,13 +6,14 @@ pub mod units;
 use std::{path::PathBuf, time::Duration};
 
 use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum, parser::ValueSource};
+use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::{access_log::AccessLogConfig, listener::ListenAddr};
 use site::{HttpOptions, Merge, PhpOptions, SendfileOptions, Site, SiteOptions, Toggle, Whole};
 use units::{ByteSize, parse_duration};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
     /// `threads` with a thread safe (ZTS) PHP, `process` otherwise.
@@ -512,5 +513,37 @@ mod tests {
             count += 1;
         }
         assert!(count > 0);
+    }
+
+    /// `config.schema.json`, for the editors: written again with `UPDATE_SCHEMA=1`.
+    #[test]
+    fn the_schema_is_up_to_date() {
+        let mut generator = schemars::SchemaGenerator::default();
+        let mut schema = generator.root_schema_for::<file::FileConfig>();
+        schema.insert("title".into(), "The configuration of hyperphp".into());
+        schemars::transform::transform_subschemas(&mut accept_variables, &mut schema);
+        let schema = serde_json::to_string_pretty(&schema).unwrap() + "\n";
+
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config.schema.json");
+        if std::env::var_os("UPDATE_SCHEMA").is_some() {
+            std::fs::write(&path, &schema).unwrap();
+        }
+        assert!(
+            std::fs::read_to_string(&path).is_ok_and(|current| current == schema),
+            "config.schema.json is not the one of the configuration: run the tests with UPDATE_SCHEMA=1"
+        );
+    }
+
+    /// A `${VARIABLE}` is a string until the server replaces it, also for a number or a boolean.
+    fn accept_variables(schema: &mut schemars::Schema) {
+        schemars::transform::transform_subschemas(&mut accept_variables, schema);
+        let Some(types) = schema.get("type") else { return };
+        let mut types = types.as_array().cloned().unwrap_or_else(|| vec![types.clone()]);
+        let scalar = types.iter().any(|t| t == "boolean" || t == "integer" || t == "number");
+        if scalar && !types.iter().any(|t| t == "string") {
+            types.push("string".into());
+            schema.insert("type".into(), types.into());
+            schema.insert("pattern".into(), r"\$\{".into());
+        }
     }
 }

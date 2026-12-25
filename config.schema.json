@@ -1,0 +1,1233 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "The configuration of hyperphp",
+  "type": "object",
+  "properties": {
+    "$schema": {
+      "description": "The schema of the file, for the editors.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "access_log": {
+      "description": "Where the requests are logged.",
+      "anyOf": [
+        {
+          "type": [
+            "boolean",
+            "null",
+            "string"
+          ],
+          "pattern": "\\$\\{"
+        },
+        {
+          "$ref": "#/$defs/AccessLogConfig"
+        }
+      ]
+    },
+    "certificate": {
+      "$ref": "#/$defs/CertificateOptions"
+    },
+    "debug": {
+      "description": "Log the debug messages.",
+      "type": [
+        "boolean",
+        "null",
+        "string"
+      ],
+      "default": null,
+      "pattern": "\\$\\{"
+    },
+    "header_read_timeout": {
+      "description": "Time a connection has to send the headers of a request.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Duration"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "headers": {
+      "description": "Headers set on the responses.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      },
+      "default": {}
+    },
+    "http": {
+      "$ref": "#/$defs/HttpOptions"
+    },
+    "io_threads": {
+      "description": "Threads serving the HTTP connections: the number of CPUs by default.",
+      "type": [
+        "integer",
+        "null",
+        "string"
+      ],
+      "format": "uint",
+      "default": null,
+      "minimum": 0,
+      "pattern": "\\$\\{"
+    },
+    "listen": {
+      "description": "Addresses to listen on: `host:port`, `:port`, `tls://host:port` or `unix:/path`.",
+      "anyOf": [
+        {
+          "description": "One value or a list of them.",
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "log": {
+      "description": "Where the server logs: stderr by default.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/LogOutput"
+      }
+    },
+    "metrics": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Metrics"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "mode": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Mode"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "php": {
+      "anyOf": [
+        {
+          "type": [
+            "boolean",
+            "null",
+            "string"
+          ],
+          "pattern": "\\$\\{"
+        },
+        {
+          "$ref": "#/$defs/PhpOptions"
+        }
+      ]
+    },
+    "pools": {
+      "description": "The PHP workers, by name: one pool for now.",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/Pool"
+      }
+    },
+    "root": {
+      "description": "The document root.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "routes": {
+      "description": "Options for some paths of the default site.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Route"
+      }
+    },
+    "shutdown_timeout": {
+      "description": "Time given to the requests in flight on a graceful stop.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Duration"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "telemetry": {
+      "$ref": "#/$defs/Telemetry"
+    },
+    "trusted_proxies": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TrustedProxiesConfig"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "virtual_hosts": {
+      "description": "Sites for some domains. They take from the top of the file what they do not set.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/VirtualHost"
+      }
+    },
+    "watch": {
+      "description": "Paths whose changes load the PHP code again, for development.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Watch"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "AccessLogConfig": {
+      "description": "The `access_log` section.",
+      "type": "object",
+      "properties": {
+        "address": {
+          "description": "The server of `output: syslog`: `udp://host:port`, or `unix:///dev/log`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "format": {
+          "$ref": "#/$defs/Format"
+        },
+        "output": {
+          "$ref": "#/$defs/Output"
+        },
+        "path": {
+          "description": "The file of `output: file`, opened for appending.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tag": {
+          "description": "The application name of the syslog messages: `hyperphp` by default.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "output"
+      ]
+    },
+    "AcmeOptions": {
+      "description": "The `certificate.acme` section.",
+      "type": "object",
+      "properties": {
+        "ca": {
+          "description": "The certificate of the authority, in PEM, when the system does not trust it (a test\nauthority, as Pebble).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "contacts": {
+          "description": "`mailto:` addresses the authority writes to about the certificates.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "type": "string"
+          }
+        },
+        "directory_url": {
+          "description": "Let's Encrypt by default.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "domains": {
+          "description": "The names of the certificate, instead of the domains of the virtual host. The default site\nhas no domains: it only gets a certificate for these.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "type": "string"
+          }
+        },
+        "storage": {
+          "description": "Where the account and the certificates stay between two starts: `/var/lib/hyperphp/acme` by\ndefault.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
+    "ByteSize": {
+      "description": "A size: `512K`, `1M`, `1G`, or a number of bytes.",
+      "type": [
+        "string",
+        "integer"
+      ],
+      "minimum": 0,
+      "pattern": "^\\d+ *([KMGkmg][iI]?)?[bB]?$|\\$\\{"
+    },
+    "CertificateOptions": {
+      "description": "The `certificate` section: the certificates of the `tls://` listeners.",
+      "type": "object",
+      "properties": {
+        "acme": {
+          "description": "Certificates from an ACME authority, for the domains of the virtual host.",
+          "anyOf": [
+            {
+              "type": [
+                "boolean",
+                "null",
+                "string"
+              ],
+              "pattern": "\\$\\{"
+            },
+            {
+              "$ref": "#/$defs/AcmeOptions"
+            }
+          ]
+        },
+        "file": {
+          "description": "Certificates in files, one per entry: each serves the names it has.",
+          "anyOf": [
+            {
+              "description": "One value or a list of them.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/FileCertificate"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/FileCertificate"
+                  }
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Duration": {
+      "description": "A duration: `30s`, `250ms`, `2m`, `1h`, or a number of seconds.",
+      "type": [
+        "string",
+        "integer"
+      ],
+      "minimum": 0,
+      "pattern": "^\\d+(ms|s|m|h)?$|\\$\\{"
+    },
+    "FileCertificate": {
+      "description": "An entry of `certificate.file`.",
+      "type": "object",
+      "properties": {
+        "certificates": {
+          "description": "The certificate then its chain, in PEM: in one file or several.",
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        },
+        "key": {
+          "description": "The private key, in PEM.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "key",
+        "certificates"
+      ]
+    },
+    "Format": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "json"
+          ]
+        },
+        {
+          "description": "The combined log format of Apache and nginx, with the duration in seconds.",
+          "type": "string",
+          "const": "text"
+        }
+      ]
+    },
+    "Format2": {
+      "type": "string",
+      "enum": [
+        "text",
+        "json"
+      ]
+    },
+    "HttpOptions": {
+      "description": "The `http` section.",
+      "type": "object",
+      "properties": {
+        "body_buffer_size": {
+          "description": "Request bodies up to this size are read before PHP starts.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ByteSize"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "compress": {
+          "description": "Compress the responses with brotli or gzip.",
+          "anyOf": [
+            {
+              "type": [
+                "boolean",
+                "null",
+                "string"
+              ],
+              "pattern": "\\$\\{"
+            },
+            {
+              "$ref": "#/$defs/Levels"
+            }
+          ]
+        },
+        "sendfile": {
+          "description": "Send the file a PHP response names in `X-Sendfile`.",
+          "anyOf": [
+            {
+              "type": [
+                "boolean",
+                "null",
+                "string"
+              ],
+              "pattern": "\\$\\{"
+            },
+            {
+              "$ref": "#/$defs/SendfileOptions"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Level": {
+      "type": "string",
+      "enum": [
+        "trace",
+        "debug",
+        "info",
+        "warn",
+        "error"
+      ]
+    },
+    "Levels": {
+      "description": "The levels of the encoders: the fastest by default. Brotli 1 is still smaller than gzip 6 on\nJSON; each level above costs requests per second for a few percent of bytes.",
+      "type": "object",
+      "properties": {
+        "brotli": {
+          "description": "0 to 11.",
+          "type": [
+            "integer",
+            "string"
+          ],
+          "format": "uint32",
+          "default": 1,
+          "minimum": 0,
+          "pattern": "\\$\\{"
+        },
+        "gzip": {
+          "description": "1 to 9.",
+          "type": [
+            "integer",
+            "string"
+          ],
+          "format": "uint32",
+          "default": 1,
+          "minimum": 0,
+          "pattern": "\\$\\{"
+        }
+      },
+      "additionalProperties": false
+    },
+    "LogOutput": {
+      "type": "object",
+      "properties": {
+        "format": {
+          "$ref": "#/$defs/Format2"
+        },
+        "level": {
+          "description": "The least severe level written: `trace`, `debug`, `info` (or `debug` with `--debug`),\n`warn`, `error`. `RUST_LOG` wins over it.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Level"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "output": {
+          "$ref": "#/$defs/Output2"
+        },
+        "path": {
+          "description": "The file of `output: file`, opened for appending.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Metrics": {
+      "type": "object",
+      "properties": {
+        "listen": {
+          "description": "`host:port` or `unix:/path`.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "listen"
+      ]
+    },
+    "Mode": {
+      "oneOf": [
+        {
+          "description": "`threads` with a thread safe (ZTS) PHP, `process` otherwise.",
+          "type": "string",
+          "const": "auto"
+        },
+        {
+          "description": "One process, PHP runs on a pool of threads. Needs a ZTS PHP.",
+          "type": "string",
+          "const": "threads"
+        },
+        {
+          "description": "A master process forks the workers, each runs one PHP request at a time, like php-fpm.",
+          "type": "string",
+          "const": "process"
+        }
+      ]
+    },
+    "Output": {
+      "type": "string",
+      "enum": [
+        "stdout",
+        "stderr",
+        "file",
+        "syslog"
+      ]
+    },
+    "Output2": {
+      "type": "string",
+      "enum": [
+        "stderr",
+        "stdout",
+        "file"
+      ]
+    },
+    "PathMatch": {
+      "description": "One of the two.",
+      "type": "object",
+      "properties": {
+        "exact": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "prefix": {
+          "description": "Whole segments: `/api` is not a prefix of `/apiary`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
+    "PhpIni": {
+      "anyOf": [
+        {
+          "type": [
+            "boolean",
+            "string"
+          ],
+          "pattern": "\\$\\{"
+        },
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "PhpOptions": {
+      "description": "The `php` section: `false` serves only the static files.",
+      "type": "object",
+      "properties": {
+        "fallback": {
+          "description": "The script of the paths that match no file. Empty: a 404.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "index": {
+          "description": "The script of a directory.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "pool": {
+          "description": "The pool of `pools` that runs the scripts.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
+    "Pool": {
+      "description": "The PHP workers: what they are before they know the request they serve.",
+      "type": "object",
+      "properties": {
+        "idle_timeout": {
+          "description": "With a range of `workers`, a worker idle for longer stops.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Duration"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "ini": {
+          "description": "INI entries, as `-d`.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/Scalar"
+          }
+        },
+        "max_memory": {
+          "description": "A worker above this memory after a request is replaced.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ByteSize"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_requests": {
+          "description": "Requests a worker process serves before it is replaced.",
+          "type": [
+            "integer",
+            "null",
+            "string"
+          ],
+          "format": "uint64",
+          "default": null,
+          "minimum": 0,
+          "pattern": "\\$\\{"
+        },
+        "php_ini": {
+          "description": "A php.ini, or `false` for none.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PhpIni"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "queue": {
+          "description": "The requests waiting for a worker.",
+          "$ref": "#/$defs/Queue"
+        },
+        "slowlog": {
+          "description": "Log the stack of the slow requests.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Slowlog"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "worker": {
+          "description": "The worker script, in worker mode.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "workers": {
+          "description": "Twice the number of CPUs by default.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkerCount"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Queue": {
+      "type": "object",
+      "properties": {
+        "size": {
+          "type": [
+            "integer",
+            "null",
+            "string"
+          ],
+          "format": "uint",
+          "default": null,
+          "minimum": 0,
+          "pattern": "\\$\\{"
+        },
+        "timeout": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Duration"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
+    "Route": {
+      "description": "The options of a site for some paths.",
+      "type": "object",
+      "properties": {
+        "access_log": {
+          "description": "Where the requests are logged.",
+          "anyOf": [
+            {
+              "type": [
+                "boolean",
+                "null",
+                "string"
+              ],
+              "pattern": "\\$\\{"
+            },
+            {
+              "$ref": "#/$defs/AccessLogConfig"
+            }
+          ]
+        },
+        "headers": {
+          "description": "Headers set on the responses.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        },
+        "http": {
+          "$ref": "#/$defs/HttpOptions"
+        },
+        "path": {
+          "$ref": "#/$defs/PathMatch"
+        },
+        "php": {
+          "anyOf": [
+            {
+              "type": [
+                "boolean",
+                "null",
+                "string"
+              ],
+              "pattern": "\\$\\{"
+            },
+            {
+              "$ref": "#/$defs/PhpOptions"
+            }
+          ]
+        },
+        "root": {
+          "description": "The document root.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
+    "Scalar": {
+      "description": "An INI value: `256M`, `1`, `true`.",
+      "anyOf": [
+        {
+          "type": [
+            "boolean",
+            "string"
+          ],
+          "pattern": "\\$\\{"
+        },
+        {
+          "type": [
+            "integer",
+            "string"
+          ],
+          "format": "int64",
+          "pattern": "\\$\\{"
+        },
+        {
+          "type": [
+            "number",
+            "string"
+          ],
+          "format": "double",
+          "pattern": "\\$\\{"
+        },
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "SendfileOptions": {
+      "description": "The `http.sendfile` section.",
+      "type": "object",
+      "properties": {
+        "header": {
+          "description": "The header of the responses with a file: `X-Sendfile` or `X-Accel-Redirect`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "roots": {
+          "description": "The directories the files may come from. Empty: the document root.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "Slowlog": {
+      "type": "object",
+      "properties": {
+        "max_frames": {
+          "type": [
+            "integer",
+            "null",
+            "string"
+          ],
+          "format": "uint",
+          "default": null,
+          "minimum": 0,
+          "pattern": "\\$\\{"
+        },
+        "timeout": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Duration"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
+    "Telemetry": {
+      "type": "object",
+      "properties": {
+        "logs": {
+          "type": [
+            "boolean",
+            "null",
+            "string"
+          ],
+          "default": null,
+          "pattern": "\\$\\{"
+        },
+        "metrics": {
+          "type": [
+            "boolean",
+            "null",
+            "string"
+          ],
+          "default": null,
+          "pattern": "\\$\\{"
+        },
+        "profile": {
+          "type": [
+            "boolean",
+            "null",
+            "string"
+          ],
+          "default": null,
+          "pattern": "\\$\\{"
+        },
+        "trace": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Trace"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Trace": {
+      "description": "`trace: true`, or its options.",
+      "anyOf": [
+        {
+          "type": [
+            "boolean",
+            "string"
+          ],
+          "pattern": "\\$\\{"
+        },
+        {
+          "$ref": "#/$defs/TraceOptions"
+        }
+      ]
+    },
+    "TraceOptions": {
+      "type": "object",
+      "properties": {
+        "default_functions": {
+          "type": [
+            "boolean",
+            "null",
+            "string"
+          ],
+          "default": null,
+          "pattern": "\\$\\{"
+        },
+        "functions": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "redact_query": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "sample": {
+          "description": "The ratio of the requests to record: `[HOST]/PATH=RATIO`, the first that matches applies.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "TrustedProxiesConfig": {
+      "description": "The `trusted_proxies` section.",
+      "type": "object",
+      "properties": {
+        "forwarded": {
+          "type": [
+            "boolean",
+            "string"
+          ],
+          "default": true,
+          "pattern": "\\$\\{"
+        },
+        "ips": {
+          "description": "Addresses or networks of the proxies, as `10.0.0.0/8`. Empty: the loopback and private\nnetworks.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "x_forwarded_for": {
+          "type": [
+            "boolean",
+            "string"
+          ],
+          "default": true,
+          "pattern": "\\$\\{"
+        },
+        "x_forwarded_host": {
+          "type": [
+            "boolean",
+            "string"
+          ],
+          "default": false,
+          "pattern": "\\$\\{"
+        },
+        "x_forwarded_proto": {
+          "type": [
+            "boolean",
+            "string"
+          ],
+          "default": true,
+          "pattern": "\\$\\{"
+        }
+      },
+      "additionalProperties": false
+    },
+    "VirtualHost": {
+      "description": "The options of a site for some domains.",
+      "type": "object",
+      "properties": {
+        "access_log": {
+          "description": "Where the requests are logged.",
+          "anyOf": [
+            {
+              "type": [
+                "boolean",
+                "null",
+                "string"
+              ],
+              "pattern": "\\$\\{"
+            },
+            {
+              "$ref": "#/$defs/AccessLogConfig"
+            }
+          ]
+        },
+        "certificate": {
+          "$ref": "#/$defs/CertificateOptions"
+        },
+        "domains": {
+          "description": "`example.com`, `*.example.com`, or with the listener: `tls://example.com:443`, `:8081`.",
+          "anyOf": [
+            {
+              "description": "One value or a list of them.",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "headers": {
+          "description": "Headers set on the responses.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        },
+        "http": {
+          "$ref": "#/$defs/HttpOptions"
+        },
+        "php": {
+          "anyOf": [
+            {
+              "type": [
+                "boolean",
+                "null",
+                "string"
+              ],
+              "pattern": "\\$\\{"
+            },
+            {
+              "$ref": "#/$defs/PhpOptions"
+            }
+          ]
+        },
+        "root": {
+          "description": "The document root.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "routes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Route"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "Watch": {
+      "description": "`watch: [src, config]`, or with what to ignore.",
+      "anyOf": [
+        {
+          "description": "One value or a list of them.",
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        },
+        {
+          "$ref": "#/$defs/WatchConfig"
+        }
+      ]
+    },
+    "WatchConfig": {
+      "description": "The `watch` section: the paths, or the paths and what to ignore in them.",
+      "type": "object",
+      "properties": {
+        "ignore": {
+          "description": "Directories (`var/cache`) whose changes do not reload, at any depth. [`DEFAULT_IGNORE`] when\nnot given.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "paths"
+      ]
+    },
+    "WorkerCount": {
+      "description": "A number of workers, or a range they scale in: `16`, `4..32`.",
+      "anyOf": [
+        {
+          "type": [
+            "string",
+            "integer"
+          ],
+          "minimum": 1,
+          "pattern": "^\\d+( *\\.\\. *\\d+)?$|\\$\\{"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "max": {
+              "type": [
+                "integer",
+                "string"
+              ],
+              "minimum": 1,
+              "pattern": "\\$\\{"
+            },
+            "min": {
+              "type": [
+                "integer",
+                "string"
+              ],
+              "minimum": 1,
+              "pattern": "\\$\\{"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "min",
+            "max"
+          ]
+        }
+      ]
+    }
+  }
+}

@@ -1,3 +1,5 @@
+# yaml-language-server: $schema=../../config.schema.json
+
 # Development: copy it as hyperphp.yaml at the root of a project, and run `hyperphp` there. The
 # paths are relative to this file.
 

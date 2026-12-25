@@ -1,8 +1,9 @@
 //! What a site can set: the top of the configuration file, a virtual host and a route have the
 //! same sections, and each takes from the level above what it does not set.
 
-use std::{collections::BTreeMap, fmt, marker::PhantomData, path::PathBuf};
+use std::{borrow::Cow, collections::BTreeMap, fmt, marker::PhantomData, path::PathBuf};
 
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{
     Deserialize, Deserializer,
     de::{MapAccess, Visitor, value::MapAccessDeserializer},
@@ -92,6 +93,20 @@ impl<'de, T: Deserialize<'de> + Default> Deserialize<'de> for Toggle<T> {
     }
 }
 
+impl<T: JsonSchema> JsonSchema for Toggle<T> {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> Cow<'static, str> {
+        format!("Toggle_{}", T::schema_name()).into()
+    }
+
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        json_schema!({ "anyOf": [{ "type": ["boolean", "null"] }, generator.subschema_for::<T>()] })
+    }
+}
+
 /// Options taken as a whole: a level that sets some replaces the ones above.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Whole<T>(pub Option<T>);
@@ -111,6 +126,20 @@ impl<T: Clone> Merge for Whole<T> {
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for Whole<T> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         T::deserialize(deserializer).map(|value| Self(Some(value)))
+    }
+}
+
+impl<T: JsonSchema> JsonSchema for Whole<T> {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> Cow<'static, str> {
+        T::schema_name()
+    }
+
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        generator.subschema_for::<T>()
     }
 }
 
@@ -147,23 +176,30 @@ impl SiteOptions {
 }
 
 /// The `php` section: `false` serves only the static files.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 #[serde(default)]
+#[schemars(deny_unknown_fields)]
 pub struct PhpOptions {
     /// The pool of `pools` that runs the scripts.
     pub pool: Option<String>,
+    /// The script of a directory.
     pub index: Option<String>,
+    /// The script of the paths that match no file. Empty: a 404.
     pub fallback: Option<String>,
 }
 
 merge!(PhpOptions { pool, index, fallback });
 
 /// The `http` section.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 #[serde(default)]
+#[schemars(deny_unknown_fields)]
 pub struct HttpOptions {
+    /// Compress the responses with brotli or gzip.
     pub compress: Toggle<Whole<Levels>>,
+    /// Send the file a PHP response names in `X-Sendfile`.
     pub sendfile: Toggle<SendfileOptions>,
+    /// Request bodies up to this size are read before PHP starts.
     pub body_buffer_size: Option<ByteSize>,
 }
 
@@ -174,8 +210,9 @@ merge!(HttpOptions {
 });
 
 /// The `http.sendfile` section.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 #[serde(default)]
+#[schemars(deny_unknown_fields)]
 pub struct SendfileOptions {
     /// The header of the responses with a file: `X-Sendfile` or `X-Accel-Redirect`.
     pub header: Option<String>,
@@ -186,8 +223,9 @@ pub struct SendfileOptions {
 merge!(SendfileOptions { header, roots });
 
 /// The `certificate` section: the certificates of the `tls://` listeners.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 #[serde(default)]
+#[schemars(deny_unknown_fields)]
 pub struct CertificateOptions {
     /// Certificates in files, one per entry: each serves the names it has.
     pub file: Option<OneOrMany<FileCertificate>>,
@@ -211,8 +249,9 @@ impl CertificateOptions {
 }
 
 /// The `certificate.acme` section.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 #[serde(default)]
+#[schemars(deny_unknown_fields)]
 pub struct AcmeOptions {
     /// The names of the certificate, instead of the domains of the virtual host. The default site
     /// has no domains: it only gets a certificate for these.
@@ -243,14 +282,18 @@ impl Merge for AcmeOptions {
 }
 
 /// The options of a site for some paths.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 #[serde(default)]
+#[schemars(deny_unknown_fields)]
 pub struct Route {
     pub path: PathMatch,
+    /// The document root.
     pub root: Option<PathBuf>,
     pub php: Toggle<PhpOptions>,
     pub http: HttpOptions,
+    /// Headers set on the responses.
     pub headers: BTreeMap<String, String>,
+    /// Where the requests are logged.
     pub access_log: Toggle<Whole<AccessLogConfig>>,
 }
 
@@ -269,8 +312,9 @@ impl Route {
 }
 
 /// One of the two.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 #[serde(default)]
+#[schemars(deny_unknown_fields)]
 pub struct PathMatch {
     pub exact: Option<String>,
     /// Whole segments: `/api` is not a prefix of `/apiary`.
@@ -278,15 +322,19 @@ pub struct PathMatch {
 }
 
 /// The options of a site for some domains.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 #[serde(default)]
+#[schemars(deny_unknown_fields)]
 pub struct VirtualHost {
     /// `example.com`, `*.example.com`, or with the listener: `tls://example.com:443`, `:8081`.
     pub domains: Option<OneOrMany<String>>,
+    /// The document root.
     pub root: Option<PathBuf>,
     pub php: Toggle<PhpOptions>,
     pub http: HttpOptions,
+    /// Headers set on the responses.
     pub headers: BTreeMap<String, String>,
+    /// Where the requests are logged.
     pub access_log: Toggle<Whole<AccessLogConfig>>,
     pub certificate: CertificateOptions,
     pub routes: Vec<Route>,

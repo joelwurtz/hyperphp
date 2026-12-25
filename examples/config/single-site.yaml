@@ -1,3 +1,5 @@
+# yaml-language-server: $schema=../../config.schema.json
+
 # One application behind a front controller, as Symfony or Laravel: every path that is not a file of
 # `root` goes to index.php.
 #

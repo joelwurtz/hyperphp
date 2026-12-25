@@ -3,10 +3,11 @@
 
 use std::net::IpAddr;
 
+use schemars::JsonSchema;
 use serde::Deserialize;
 
 /// The `trusted_proxies` section.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct TrustedProxiesConfig {
     /// Addresses or networks of the proxies, as `10.0.0.0/8`. Empty: the loopback and private

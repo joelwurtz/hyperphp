@@ -15,7 +15,7 @@ use mime::Mime;
 
 /// The levels of the encoders: the fastest by default. Brotli 1 is still smaller than gzip 6 on
 /// JSON; each level above costs requests per second for a few percent of bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct Levels {
     /// 0 to 11.

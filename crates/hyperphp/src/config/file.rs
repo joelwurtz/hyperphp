@@ -6,6 +6,7 @@ use std::{
     time::Duration,
 };
 
+use schemars::JsonSchema;
 use serde::Deserialize;
 
 use super::{
@@ -19,39 +20,60 @@ use crate::{access_log::AccessLogConfig, listener::ListenAddr};
 /// The names the server looks for, in `./`, `~/.config/hyperphp/` then `/etc/hyperphp/`.
 const FILE_NAMES: &[&str] = &["hyperphp.yaml", "hyperphp.yml", "hyperphp.json", "hyperphp.toml"];
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(default)]
+#[schemars(deny_unknown_fields)]
 pub struct FileConfig {
+    /// The schema of the file, for the editors.
+    #[serde(rename = "$schema")]
+    pub schema: Option<String>,
+
     // The default site: what the virtual hosts take when they do not set it.
+    /// The document root.
     pub root: Option<PathBuf>,
     pub php: Toggle<PhpOptions>,
     pub http: HttpOptions,
+    /// Headers set on the responses.
     pub headers: BTreeMap<String, String>,
+    /// Where the requests are logged.
     pub access_log: Toggle<Whole<AccessLogConfig>>,
     pub certificate: CertificateOptions,
+    /// Options for some paths of the default site.
     pub routes: Vec<Route>,
+    /// Sites for some domains. They take from the top of the file what they do not set.
     pub virtual_hosts: Vec<VirtualHost>,
 
     // The server.
+    /// Addresses to listen on: `host:port`, `:port`, `tls://host:port` or `unix:/path`.
     #[serde(deserialize_with = "listen")]
+    #[schemars(with = "Option<OneOrMany<String>>")]
     pub listen: Option<Vec<ListenAddr>>,
     pub mode: Option<Mode>,
+    /// The PHP workers, by name: one pool for now.
     pub pools: BTreeMap<String, Pool>,
+    /// Threads serving the HTTP connections: the number of CPUs by default.
     pub io_threads: Option<usize>,
+    /// Time a connection has to send the headers of a request.
     #[serde(deserialize_with = "units::duration")]
+    #[schemars(with = "Option<units::DurationSchema>")]
     pub header_read_timeout: Option<Duration>,
     pub trusted_proxies: Option<crate::proxy::TrustedProxiesConfig>,
     pub metrics: Option<Metrics>,
     pub telemetry: Telemetry,
+    /// Where the server logs: stderr by default.
     pub log: Vec<LogOutput>,
+    /// Paths whose changes load the PHP code again, for development.
     pub watch: Option<Watch>,
+    /// Time given to the requests in flight on a graceful stop.
     #[serde(deserialize_with = "units::duration")]
+    #[schemars(with = "Option<units::DurationSchema>")]
     pub shutdown_timeout: Option<Duration>,
+    /// Log the debug messages.
     pub debug: Option<bool>,
 }
 
 /// `watch: [src, config]`, or with what to ignore.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum Watch {
     Paths(OneOrMany<PathBuf>),
@@ -71,9 +93,11 @@ impl Watch {
 }
 
 /// The PHP workers: what they are before they know the request they serve.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(default)]
+#[schemars(deny_unknown_fields)]
 pub struct Pool {
+    /// Twice the number of CPUs by default.
     pub workers: Option<units::WorkerCount>,
     /// The worker script, in worker mode.
     pub worker: Option<PathBuf>,
@@ -81,15 +105,21 @@ pub struct Pool {
     pub php_ini: Option<PhpIni>,
     /// INI entries, as `-d`.
     pub ini: BTreeMap<String, Scalar>,
+    /// With a range of `workers`, a worker idle for longer stops.
     #[serde(deserialize_with = "units::duration")]
+    #[schemars(with = "Option<units::DurationSchema>")]
     pub idle_timeout: Option<Duration>,
+    /// Requests a worker process serves before it is replaced.
     pub max_requests: Option<u64>,
+    /// A worker above this memory after a request is replaced.
     pub max_memory: Option<ByteSize>,
+    /// Log the stack of the slow requests.
     pub slowlog: Option<Slowlog>,
+    /// The requests waiting for a worker.
     pub queue: Queue,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum PhpIni {
     None(bool),
@@ -97,7 +127,7 @@ pub enum PhpIni {
 }
 
 /// An INI value: `256M`, `1`, `true`.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum Scalar {
     Bool(bool),
@@ -118,30 +148,37 @@ impl Scalar {
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct Slowlog {
     #[serde(deserialize_with = "units::duration")]
+    #[schemars(with = "Option<units::DurationSchema>")]
     pub timeout: Option<Duration>,
     pub max_frames: Option<usize>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(default)]
+#[schemars(deny_unknown_fields)]
 pub struct Queue {
     pub size: Option<usize>,
     #[serde(deserialize_with = "units::duration")]
+    #[schemars(with = "Option<units::DurationSchema>")]
     pub timeout: Option<Duration>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
 pub struct Metrics {
+    /// `host:port` or `unix:/path`.
     #[serde(deserialize_with = "units::from_str")]
+    #[schemars(with = "String")]
     pub listen: ListenAddr,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(default)]
+#[schemars(deny_unknown_fields)]
 pub struct Telemetry {
     pub trace: Option<Trace>,
     pub logs: Option<bool>,
@@ -150,19 +187,22 @@ pub struct Telemetry {
 }
 
 /// `trace: true`, or its options.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum Trace {
     Enabled(bool),
     Options(TraceOptions),
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(default)]
+#[schemars(deny_unknown_fields)]
 pub struct TraceOptions {
     pub functions: Vec<String>,
     pub default_functions: Option<bool>,
+    /// The ratio of the requests to record: `[HOST]/PATH=RATIO`, the first that matches applies.
     #[serde(deserialize_with = "sample_rules")]
+    #[schemars(with = "Vec<String>")]
     pub sample: Vec<hyperphp_tower::otel::SampleRule>,
     pub redact_query: Vec<String>,
 }
@@ -310,7 +350,7 @@ mod tests {
             ),
             (
                 "hyperphp.json",
-                r#"{"listen": [":8081"], "pools": {"app": {"workers": 4, "ini": {"memory_limit": "256M", "display_errors": false}, "queue": {"timeout": "5s"}}}, "virtual_hosts": [{"domains": ["a.test"], "php": false, "unknown": 1}], "unknown": 1}"#,
+                r#"{"$schema": "config.schema.json", "listen": [":8081"], "pools": {"app": {"workers": 4, "ini": {"memory_limit": "256M", "display_errors": false}, "queue": {"timeout": "5s"}}}, "virtual_hosts": [{"domains": ["a.test"], "php": false, "unknown": 1}], "unknown": 1}"#,
             ),
             (
                 "hyperphp.toml",

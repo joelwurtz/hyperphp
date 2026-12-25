@@ -17,13 +17,14 @@ use http::{Request, Response, header};
 use http_body::{Body, Frame, SizeHint};
 use http_body_util::BodyExt;
 use hyperphp_tower::{BoxError, ResponseBody};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 /// Entries waiting for the thread that writes them. Above, they are dropped.
 const QUEUE_SIZE: usize = 64 * 1024;
 
 /// The `access_log` section.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AccessLogConfig {
     pub output: Output,
@@ -55,7 +56,7 @@ impl AccessLogConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Output {
     Stdout,
@@ -64,7 +65,7 @@ pub enum Output {
     Syslog,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Format {
     /// The combined log format of Apache and nginx, with the duration in seconds.

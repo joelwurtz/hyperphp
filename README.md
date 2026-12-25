@@ -279,6 +279,13 @@ or `hyperphp.toml` of `./`, `~/.config/hyperphp/` (`$XDG_CONFIG_HOME/hyperphp/`)
 - `${NAME}` is the environment variable `NAME`, `${NAME:-default}` gives a default when it is not
   set or empty, `$$` is a `$`. A variable that is not set, without a default, is an error.
 - A key the server does not know is logged, as a typo.
+- [`config.schema.json`](config.schema.json) is its JSON schema: an editor completes the keys and shows
+  the errors, with this first line in YAML (`"$schema"` in JSON):
+
+  ```yaml
+  # yaml-language-server: $schema=https://raw.githubusercontent.com/joelwurtz/hyperphp/main/config.schema.json
+  ```
+
 - The paths are relative to the directory of the file.
 
 The top of the file is the default site. A server with one site needs nothing else:
