@@ -16,7 +16,7 @@ PHP is not thread safe unless it is built with ZTS, so hyperphp has two modes:
 
 | Mode      | PHP     | How it runs                                                                    |
 | --------- | ------- | ------------------------------------------------------------------------------ |
-| `threads` | ZTS     | One process. A pool of PHP threads takes the requests from one shared queue.  |
+| `threads` | ZTS     | One process. A pool of PHP threads takes the requests from one shared queue.   |
 | `process` | NTS/ZTS | The same HTTP threads, PHP runs in worker processes that share a queue.       |
 
 `threads` mode needs the `threads` feature, which needs a ZTS PHP: the build fails otherwise.
@@ -299,7 +299,8 @@ pools:
 
 [`examples/config/`](examples/config) has complete files to start from: [one application](examples/config/single-site.yaml),
 [worker mode](examples/config/worker.yaml) behind a load balancer,
-[several sites](examples/config/virtual-hosts.yaml), [HTTPS](examples/config/https.yaml) with Let's Encrypt, and
+[several sites](examples/config/virtual-hosts.yaml), [several pools](examples/config/pools.yaml) of PHP workers,
+[HTTPS](examples/config/https.yaml) with Let's Encrypt, and
 [development](examples/config/development.yaml).
 
 ### Virtual hosts and routes
@@ -348,11 +349,45 @@ virtual_hosts:
   have them.
 - With virtual hosts and no `root` at the top (nor `ROOT`), the other domains get a 404.
 - Without PHP, a directory serves its `index.html`, and a `.php` file is a 404, not its source.
-- In worker mode, the PHP requests of every site go to the worker script, with the
+- In worker mode, the PHP requests of every site of the pool go to its worker script, with the
   `DOCUMENT_ROOT` of their site.
 
 The options of the command line win over the top of the file, and the `-d` entries over the `ini` of
-the pool. What a virtual host or a route sets wins over the options.
+the pools. What a virtual host or a route sets wins over the options.
+
+### Pools
+
+`pools` are the PHP workers, as the pools of php-fpm: each has its own workers, queue, php.ini, `ini`
+entries, worker script and opcache. A site, or a route, chooses its own with `php.pool`:
+
+```yaml
+root: /srv/app/public
+php: { pool: web }
+
+pools:
+  web: { workers: 8..32 }
+  api: { workers: 8, worker: /srv/api/public/index.php }
+  slow: { workers: 2, ini: { memory_limit: 1G, max_execution_time: 300 } }
+
+routes:
+  - path: { prefix: /export }
+    php: { pool: slow }          # its long requests do not take the workers of `web`
+
+virtual_hosts:
+  - domains: [api.example.com]
+    root: /srv/api/public
+    php: { pool: api }
+```
+
+- With one pool, or none, `php.pool` is not needed. With several, a site that runs PHP must have one,
+  its own or the one of the level above.
+- Several pools need `process` mode: PHP threads share the PHP engine of their process, with one
+  php.ini.
+- The options of the command line about the workers (`--workers`, `-c`, `-d`, `--max-requests`...)
+  win in every pool. `--worker` is an error with several pools.
+- `SIGHUP` and `--watch` reload every pool.
+- The pools isolate the load and the PHP configuration, not the users: every worker runs as the user of
+  the server.
 
 ### Reference
 
@@ -360,7 +395,7 @@ the pool. What a virtual host or a route sets wins over the options.
 # The default site: also in a virtual host and in a route
 root: public                     # ROOT
 php:                             # or false
-  pool: app                      # the only one of `pools`
+  pool: app                      # one of `pools`, not needed when there is only one
   index: index.php
   fallback: index.php
 http:
@@ -388,7 +423,7 @@ trusted_proxies:                 # --trusted-proxy
   x_forwarded_proto: true
   x_forwarded_host: false        # also the host that chooses the virtual host
 
-pools:                           # the PHP workers: one pool for now
+pools:                           # the PHP workers, see Pools
   app:
     workers: 16                  # or "4..32" (or {min: 4, max: 32}) to scale
     worker: public/index.php     # --worker
@@ -434,7 +469,8 @@ debug: false
 
 ## Metrics
 
-`--metrics-listen 127.0.0.1:9100` serves Prometheus metrics on `/metrics`, on its own address:
+`--metrics-listen 127.0.0.1:9100` serves Prometheus metrics on `/metrics`, on its own address. All but
+`hyperphp_info` have the name of their [pool](#pools) in the label `pool`, `default` without `pools`:
 
 | Metric | What it counts |
 | --- | --- |
@@ -450,10 +486,10 @@ debug: false
 The same address serves the health of the server, for a load balancer or Kubernetes:
 
 - `/healthz`: 200 while the server runs (liveness);
-- `/ready`: 200 while at least one PHP worker is ready for requests and the server does not stop,
-  503 otherwise (readiness), with the workers in JSON:
-  `{"ready":16,"workers":16,"busy":3,"queued":0,"stopping":false}`. A worker is ready once it
-  asked for its first request: in worker mode, once its script booted.
+- `/ready`: 200 while each pool has at least one PHP worker ready for requests and the server does not
+  stop, 503 otherwise (readiness), with the workers in JSON, all together then by pool:
+  `{"ready":16,"workers":16,"busy":3,"queued":0,"stopping":false,"pools":{"default":{…}}}`. A worker
+  is ready once it asked for its first request: in worker mode, once its script booted.
 
 The worker measures the queue time with the monotonic clock of the machine, the same in every
 process. A request whose client goes away before its response counts in no total.
@@ -472,6 +508,8 @@ conventions of OpenTelemetry for HTTP:
 | `hyperphp.workers`, `hyperphp.workers.busy` | The PHP workers, and the ones running a request. |
 | `hyperphp.workers.ready` | The PHP workers that started and asked for a request. |
 | `hyperphp.queue.length` | Requests waiting for a worker. |
+
+The `hyperphp.*` metrics have the name of their [pool](#pools) in the attribute `hyperphp.pool`.
 
 The route is the one of the traces (below): Symfony's, or the one of `hyperphp_set_route()`, so
 that a page counts once whatever its parameters. A request without one has no `http.route`. To

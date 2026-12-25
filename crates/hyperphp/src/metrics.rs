@@ -1,5 +1,6 @@
 //! The Prometheus metrics, served on their own address by a thread of their own, with the health
-//! of the server: `/healthz` while it runs, `/ready` while it has workers ready for requests.
+//! of the server: `/healthz` while it runs, `/ready` while each pool has workers
+//! ready for requests.
 
 use std::{
     convert::Infallible,
@@ -15,11 +16,13 @@ use http::{Method, Request, Response, StatusCode, header};
 use http_body_util::Full;
 use hyper::{body::Incoming, server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
+use hyperphp_tower::PoolStats;
 use prometheus_client::{
     encoding::{EncodeLabelSet, text::encode},
     metrics::{family::Family, gauge::Gauge},
     registry::Registry,
 };
+use serde_json::json;
 
 use crate::listener::Listener;
 
@@ -40,9 +43,9 @@ pub fn register_info(registry: &mut Registry, mode: &'static str) {
     registry.register("hyperphp_info", "The version of hyperphp and its mode", info);
 }
 
-/// What `/ready` reads: the workers of the pool, and whether the server stops.
+/// What `/ready` reads: the workers of the pools, and whether the server stops.
 pub struct Health {
-    pub pool: hyperphp_tower::Pool,
+    pub pools: Arc<crate::pools::Pools>,
     pub stopping: Arc<AtomicBool>,
 }
 
@@ -89,16 +92,20 @@ fn respond(registry: &Registry, health: &Health, request: &Request<Incoming>) ->
         "/metrics" => {}
         "/healthz" => return text(StatusCode::OK, "ok\n".into()),
         "/ready" => {
-            let stats = health.pool.stats();
             let stopping = health.stopping.load(Ordering::Relaxed);
-            let code = match stats.ready > 0 && !stopping {
+            let stats = health.pools.stats().collect::<Vec<_>>();
+            let code = match stats.iter().all(|(_, stats)| stats.ready > 0) && !stopping {
                 true => StatusCode::OK,
                 false => StatusCode::SERVICE_UNAVAILABLE,
             };
-            let body = format!(
-                "{{\"ready\":{},\"workers\":{},\"busy\":{},\"queued\":{},\"stopping\":{stopping}}}\n",
-                stats.ready, stats.workers, stats.busy, stats.queued
-            );
+            let mut body = health_of(stats.iter().map(|(_, stats)| stats));
+            body["stopping"] = stopping.into();
+            body["pools"] = stats
+                .iter()
+                .map(|(name, stats)| ((*name).to_owned(), health_of(std::iter::once(stats))))
+                .collect::<serde_json::Map<_, _>>()
+                .into();
+            let body = format!("{body}\n");
             let mut response = text(code, body);
             response.headers_mut().insert(
                 header::CONTENT_TYPE,
@@ -119,6 +126,17 @@ fn respond(registry: &Registry, health: &Health, request: &Request<Incoming>) ->
         header::HeaderValue::from_static("application/openmetrics-text; version=1.0.0; charset=utf-8"),
     );
     response
+}
+
+/// The workers of `pools` together, for `/ready`.
+fn health_of<'a>(pools: impl Iterator<Item = &'a PoolStats> + Clone) -> serde_json::Value {
+    let sum = |read: fn(&PoolStats) -> usize| pools.clone().map(read).sum::<usize>();
+    json!({
+        "ready": sum(|stats| stats.ready),
+        "workers": sum(|stats| stats.workers),
+        "busy": sum(|stats| stats.busy),
+        "queued": sum(|stats| stats.queued),
+    })
 }
 
 fn text(status: StatusCode, body: String) -> Response<Full<Bytes>> {

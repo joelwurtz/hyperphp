@@ -324,8 +324,8 @@ struct Jobs {
 }
 
 thread_local! {
-    /// The pool this thread attached to (its address), and its state.
-    static ATTACHED: RefCell<Option<(usize, Rc<IoThread>)>> = const { RefCell::new(None) };
+    /// The pools this thread attached to (their addresses), and its state in each.
+    static ATTACHED: RefCell<Vec<(usize, Rc<IoThread>)>> = const { RefCell::new(Vec::new()) };
 }
 
 impl ProcessPool {
@@ -421,7 +421,7 @@ impl ProcessPool {
     /// an attached thread (`attached_threads`) is taken.
     pub fn attach_current_thread(self: &Arc<Self>) -> bool {
         let id = Arc::as_ptr(self) as usize;
-        if ATTACHED.with(|a| a.borrow().as_ref().is_some_and(|(pool, _)| *pool == id)) {
+        if ATTACHED.with(|a| a.borrow().iter().any(|(pool, _)| *pool == id)) {
             return true;
         }
         let Some((index, jobs, sockets)) = self.attachable.lock().pop() else {
@@ -429,7 +429,7 @@ impl ProcessPool {
         };
 
         let thread = IoThread::start(self.clone(), index, jobs, sockets);
-        ATTACHED.with(|a| *a.borrow_mut() = Some((id, thread)));
+        ATTACHED.with(|a| a.borrow_mut().push((id, thread)));
 
         if let Some(all) = self.jobs.write().as_mut()
             && let Some(sender) = all
@@ -458,8 +458,8 @@ impl ProcessPool {
         let id = std::ptr::from_ref(self) as usize;
         let attached = ATTACHED.with(|a| {
             a.borrow()
-                .as_ref()
-                .filter(|(pool, _)| *pool == id)
+                .iter()
+                .find(|(pool, _)| *pool == id)
                 .map(|(_, thread)| thread.clone())
         });
         if let Some(thread) = attached {

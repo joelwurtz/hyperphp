@@ -49,7 +49,7 @@ pub struct FileConfig {
     #[schemars(with = "Option<OneOrMany<String>>")]
     pub listen: Option<Vec<ListenAddr>>,
     pub mode: Option<Mode>,
-    /// The PHP workers, by name: one pool for now.
+    /// The PHP workers, by name. A site chooses its pool with `php.pool` when there are several.
     pub pools: BTreeMap<String, Pool>,
     /// Threads serving the HTTP connections: the number of CPUs by default.
     pub io_threads: Option<usize>,

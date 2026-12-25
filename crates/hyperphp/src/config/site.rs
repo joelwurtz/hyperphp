@@ -395,6 +395,10 @@ impl Site {
     pub fn all_options(&self) -> impl Iterator<Item = &SiteOptions> {
         std::iter::once(&self.options).chain(self.routes.iter().map(|(_, options)| options))
     }
+
+    pub fn all_options_mut(&mut self) -> impl Iterator<Item = &mut SiteOptions> {
+        std::iter::once(&mut self.options).chain(self.routes.iter_mut().map(|(_, options)| options))
+    }
 }
 
 #[cfg(test)]

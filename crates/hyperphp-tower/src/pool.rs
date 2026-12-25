@@ -14,7 +14,7 @@ use hyperphp_sapi::{
 /// The PHP workers of the process: threads or worker processes. Cloning it gives another handle
 /// to the same workers.
 #[derive(Clone)]
-pub struct Pool(Arc<Backend>, Recorded);
+pub struct Pool(Arc<Backend>, Recorded, Arc<str>);
 
 /// What a [`PhpLayer`](crate::PhpLayer) records of the requests of a pool.
 #[derive(Debug, Clone, Copy)]
@@ -25,7 +25,10 @@ struct Recorded {
 
 impl std::fmt::Debug for Pool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Pool").field("mode", &self.mode()).finish()
+        f.debug_struct("Pool")
+            .field("name", &self.name())
+            .field("mode", &self.mode())
+            .finish()
     }
 }
 
@@ -61,6 +64,7 @@ pub enum PoolError {
 /// How the workers start, and what they run.
 #[derive(Debug, Clone)]
 pub struct PoolBuilder {
+    name: String,
     workers: usize,
     engine: EngineConfig,
     worker: Option<(PathBuf, PathBuf)>,
@@ -78,6 +82,7 @@ impl Default for PoolBuilder {
     fn default() -> Self {
         let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
         Self {
+            name: "default".into(),
             workers: cpus * 2,
             engine: EngineConfig::default(),
             worker: None,
@@ -94,6 +99,13 @@ impl Default for PoolBuilder {
 }
 
 impl PoolBuilder {
+    /// The name of the pool in the metrics: `default` by default. A process can have several pools
+    /// of worker processes, each with its own php.ini and worker script.
+    pub fn name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
     /// PHP workers. Defaults to twice the number of CPUs.
     pub fn workers(mut self, workers: usize) -> Self {
         self.workers = workers.max(1);
@@ -260,7 +272,11 @@ impl PoolBuilder {
             options,
             self.autoscale,
         )?;
-        Ok(Pool(Arc::new(Backend::Threads(pool)), self.recorded()))
+        Ok(Pool(
+            Arc::new(Backend::Threads(pool)),
+            self.recorded(),
+            self.name.into(),
+        ))
     }
 
     /// Starts the zygote and the worker processes. The binary must call
@@ -269,6 +285,7 @@ impl PoolBuilder {
     pub fn start_process(self) -> Result<Pool, PoolError> {
         let options = self.options()?;
         let recorded = self.recorded();
+        let name = self.name.into();
         let pool = hyperphp_process::ProcessPool::start(hyperphp_process::ProcessPoolConfig {
             workers: self.workers,
             io_threads: self.io_threads,
@@ -279,7 +296,7 @@ impl PoolBuilder {
             export_logs: self.export_logs,
             autoscale: self.autoscale,
         })?;
-        Ok(Pool(Arc::new(Backend::Process(pool)), recorded))
+        Ok(Pool(Arc::new(Backend::Process(pool)), recorded, name))
     }
 
     /// Starts the workers in `mode`.
@@ -298,6 +315,11 @@ impl PoolBuilder {
 impl Pool {
     pub fn builder() -> PoolBuilder {
         PoolBuilder::default()
+    }
+
+    /// The name the pool has in the metrics ([`PoolBuilder::name`]).
+    pub fn name(&self) -> &str {
+        &self.2
     }
 
     /// The workers record the traces of the requests ([`PoolBuilder::trace`]).

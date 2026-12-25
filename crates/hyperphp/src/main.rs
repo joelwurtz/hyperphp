@@ -5,6 +5,7 @@ mod files;
 mod listener;
 mod metrics;
 mod pipeline;
+mod pools;
 mod proxy;
 mod resolve;
 mod router;
@@ -15,13 +16,9 @@ mod sites;
 mod tls;
 mod watch;
 
-use std::{
-    path::{Path, PathBuf},
-    process::ExitCode,
-    time::Duration,
-};
+use std::{process::ExitCode, sync::Arc, time::Duration};
 
-use hyperphp_tower::{Mode as PoolMode, PhpLayer, Pool, otel::TraceConfig};
+use hyperphp_tower::Mode as PoolMode;
 use nix::sys::signal::Signal;
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
@@ -29,6 +26,7 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 use crate::{
     config::{Config, Mode},
     listener::Listener,
+    pools::{PhpPool, Pools},
     server::{Server, ServerOptions},
 };
 
@@ -93,30 +91,6 @@ fn main() -> ExitCode {
         tracing::error!("this binary is built without `{name}` mode: build it with `--features {name}`");
         return ExitCode::FAILURE;
     }
-
-    let root = match config
-        .site
-        .options
-        .root
-        .as_deref()
-        .map(sites::document_root)
-        .transpose()
-    {
-        Ok(root) => root,
-        Err(err) => {
-            tracing::error!("{err}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let worker = match (config.worker.as_deref(), &root) {
-        (Some(worker), _) if worker.is_absolute() => Some(canonical_script(worker)),
-        (Some(worker), Some(root)) => Some(root.join(worker)),
-        (Some(_), None) => {
-            tracing::error!("`--worker` is relative to a document root, and there is none: set `root`");
-            return ExitCode::FAILURE;
-        }
-        (None, _) => None,
-    };
 
     let mut listeners = Vec::with_capacity(config.listen.len());
     for addr in &config.listen {
@@ -211,38 +185,37 @@ fn main() -> ExitCode {
         }
     };
 
-    let pool = match start_pool(&config, root.as_deref(), worker.as_deref(), mode) {
-        Ok(pool) => pool,
+    let pools = match Pools::start(&config, mode) {
+        Ok(pools) => Arc::new(pools),
         Err(err) => {
-            tracing::error!("cannot start the PHP workers: {err}");
+            tracing::error!("{err}");
             return ExitCode::FAILURE;
         }
     };
 
-    let stopping = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let mut php = PhpLayer::new(pool.clone(), ()).queue_timeout(config.queue_timeout);
-    for name in &config.trace_redact_query {
-        php = php.redact_query_parameter(name);
-    }
-    if let Some(listener) = metrics_listener {
+    let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut registry = metrics_listener.as_ref().map(|_| {
         let mut registry = prometheus_client::registry::Registry::default();
         metrics::register_info(&mut registry, mode_name(mode));
-        php = php.metrics(hyperphp_tower::metrics::PhpMetrics::new(&mut registry, &pool));
+        registry
+    });
+    let php = pools.layers(&config, registry.as_mut());
+    if let (Some(listener), Some(registry)) = (metrics_listener, registry) {
         let health = metrics::Health {
-            pool: pool.clone(),
+            pools: pools.clone(),
             stopping: stopping.clone(),
         };
         if let Err(err) = metrics::serve(listener, registry, health) {
             tracing::error!("cannot serve the metrics: {err}");
-            pool.shutdown(Duration::ZERO);
+            pools.shutdown(Duration::ZERO);
             return ExitCode::FAILURE;
         }
     }
-    let http = match http_options(&config, &php, worker.as_deref()) {
+    let http = match http_options(&config, &php) {
         Ok(http) => http,
         Err(err) => {
             tracing::error!("{err}");
-            pool.shutdown(Duration::ZERO);
+            pools.shutdown(Duration::ZERO);
             return ExitCode::FAILURE;
         }
     };
@@ -253,10 +226,8 @@ fn main() -> ExitCode {
         ServerOptions {
             io_threads: config.io_threads(),
             on_thread_start: {
-                let pool = pool.clone();
-                std::sync::Arc::new(move || {
-                    pool.attach_current_thread();
-                })
+                let pools = pools.clone();
+                Arc::new(move || pools.attach_current_thread())
             },
             header_read_timeout: config.header_read_timeout,
             http,
@@ -269,7 +240,7 @@ fn main() -> ExitCode {
         Ok(server) => server,
         Err(err) => {
             tracing::error!("cannot start the HTTP server: {err}");
-            pool.shutdown(Duration::ZERO);
+            pools.shutdown(Duration::ZERO);
             return ExitCode::FAILURE;
         }
     };
@@ -282,12 +253,12 @@ fn main() -> ExitCode {
     }
 
     if let Some(watch) = &config.watch_config {
-        let reloaded = pool.clone();
+        let reloaded = pools.clone();
         if let Err(err) = watch::start(watch, move || reloaded.reload()) {
             tracing::error!("{err}");
             shutdown.cancel();
             server.join();
-            pool.shutdown(Duration::ZERO);
+            pools.shutdown(Duration::ZERO);
             return ExitCode::FAILURE;
         }
     }
@@ -302,18 +273,25 @@ fn main() -> ExitCode {
         PoolMode::Threads => "PHP threads",
         PoolMode::Process => "PHP worker processes",
     };
-    let count = match config.workers {
-        Some(config::units::WorkerCount::Range(min, max)) => format!("{min} to {max}"),
-        _ => config.workers().to_string(),
-    };
+    let counts = config.pools.iter().map(|pool| {
+        let count = match pool.workers {
+            Some(config::units::WorkerCount::Range(min, max)) => format!("{min} to {max}"),
+            _ => pool.workers().to_string(),
+        };
+        match config.pools.len() {
+            1 => count,
+            _ => format!("{} {count}", pool.name),
+        }
+    });
     tracing::info!(
-        "listening on {addresses}, {count} {workers}, {} HTTP threads",
+        "listening on {addresses}, {} {workers}, {} HTTP threads",
+        counts.collect::<Vec<_>>().join(" + "),
         config.io_threads()
     );
 
     loop {
         match signals::wait(&waited, Duration::from_secs(1)) {
-            Some(Signal::SIGHUP) => pool.reload(),
+            Some(Signal::SIGHUP) => pools.reload(),
             Some(signal) if signals::STOP.contains(&signal) => break,
             _ => {}
         }
@@ -324,7 +302,7 @@ fn main() -> ExitCode {
     shutdown.cancel();
     // The PHP workers stop once the HTTP threads stopped sending them requests.
     server.join();
-    pool.shutdown(config.shutdown_timeout);
+    pools.shutdown(config.shutdown_timeout);
     if let Some(tracer) = tracer {
         let _ = tracer.shutdown();
     }
@@ -341,82 +319,14 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// `script` with its directory canonical, as the document roots, to find it in them. The script
-/// itself may be a link.
-fn canonical_script(script: &Path) -> PathBuf {
-    match (script.parent().map(Path::canonicalize), script.file_name()) {
-        (Some(Ok(directory)), Some(name)) => directory.join(name),
-        _ => script.to_path_buf(),
-    }
-}
-
-/// `root` is the document root of the worker script while it boots.
-fn start_pool(
-    config: &Config,
-    root: Option<&Path>,
-    worker: Option<&Path>,
-    mode: PoolMode,
-) -> Result<Pool, hyperphp_tower::PoolError> {
-    // The HTTP threads queue their requests themselves.
-    let mut pool = Pool::builder()
-        .workers(config.workers())
-        .io_threads(0)
-        .attached_threads(config.io_threads())
-        .queue_size(config.queue_size)
-        .max_requests(config.max_requests);
-    if let Some(config::units::WorkerCount::Range(min, max)) = config.workers {
-        pool = pool.autoscale(min, max, config.worker_idle_timeout);
-    }
-    if let Some(timeout) = config.slowlog {
-        pool = pool.slowlog(hyperphp_tower::SlowlogConfig {
-            timeout,
-            max_frames: config.slowlog_max_frames,
-        });
-    }
-    if let Some(max_memory) = config.max_memory {
-        pool = pool.max_memory(max_memory.0);
-    }
-    if let Some(path) = &config.php_ini {
-        pool = pool.php_ini(path);
-    }
-    if config.no_php_ini {
-        pool = pool.no_php_ini();
-    }
-    for define in &config.defines {
-        pool = pool.define(define);
-    }
-    if let Some(worker) = worker {
-        let root = root.or(worker.parent()).unwrap_or(worker);
-        pool = pool.worker_script(root, worker);
-    }
-    if config.export_logs {
-        pool = pool.export_logs();
-    }
-    if config.export_metrics {
-        pool = pool.export_metrics();
-    }
-    if config.profile {
-        pool = pool.profile();
-    }
-    if config.trace {
-        let mut trace = TraceConfig::default();
-        if config.no_default_trace_functions {
-            trace.functions.clear();
-        }
-        trace.functions.extend(config.trace_function.iter().cloned());
-        pool = pool.trace(trace);
-    }
-    pool.start(mode)
-}
-
-fn http_options(config: &Config, php: &PhpLayer<()>, worker: Option<&Path>) -> Result<pipeline::HttpOptions, String> {
+fn http_options(config: &Config, pools: &[PhpPool]) -> Result<pipeline::HttpOptions, String> {
     Ok(pipeline::HttpOptions {
         trusted_proxies: config
             .trusted_proxies
             .as_ref()
             .map(proxy::TrustedProxies::new)
             .transpose()?,
-        sites: sites::build(config, php, worker)?,
+        sites: sites::build(config, pools)?,
     })
 }
 

@@ -1380,10 +1380,156 @@ fn virtual_hosts_with_a_worker_script() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Two pools: `api` in worker mode, `web` without, on one worker each.
+fn two_pools(name: &str) -> PathBuf {
+    let info = "json_encode(['pid' => getmypid(), 'zygote' => posix_getppid(), \
+                'precision' => ini_get('precision'), 'root' => basename($_SERVER['DOCUMENT_ROOT'])";
+    let worker = format!(
+        "<?php $boot = basename($_SERVER['DOCUMENT_ROOT']); $n = 0;\n\
+         while (hyperphp_handle_request(function () use (&$n, $boot) {{\n\
+         echo {info}, 'boot' => $boot, 'count' => ++$n]); }}));"
+    );
+    let page = format!("<?php usleep((int) ($_GET['us'] ?? 0)); echo {info}]);");
+    site_dir(
+        name,
+        &[
+            ("api/worker.php", &worker),
+            ("web/index.php", &page),
+            ("docs/index.html", "docs"),
+            (
+                "hyperphp.yaml",
+                "root: web\nphp: {pool: web}\npools:\n\
+                 \x20 api: {workers: 1, worker: api/worker.php, ini: {precision: 5}}\n\
+                 \x20 web: {workers: 1, ini: {precision: 7}}\n\
+                 routes: [{path: {prefix: /api}, root: api, php: {pool: api}}]\n\
+                 virtual_hosts:\n\
+                 - {domains: api.test, root: api, php: {pool: api}}\n\
+                 - {domains: docs.test, root: docs, php: false}\n",
+            ),
+        ],
+    )
+}
+
+#[test]
+fn each_pool_has_its_workers_and_its_options() {
+    let dir = two_pools("pools");
+    let config = dir.join("hyperphp.yaml");
+    let config = config.to_str().unwrap();
+
+    for mode in process_modes() {
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let address = format!("127.0.0.1:{port}");
+        let args = ["-n", "--config", config, "--metrics-listen", &address];
+        let server = Server::start_in("".as_ref(), mode, &args);
+        let json = |host: &str, path: &str| -> serde_json::Value {
+            let (status, body) = get_host(&server, host, path);
+            assert_eq!(status, 200, "{mode}: {body}");
+            serde_json::from_str(&body).unwrap_or_else(|_| panic!("{mode}: {body}"))
+        };
+
+        let web = json("a.test", "/");
+        let api = json("api.test", "/x");
+        assert_eq!((&web["precision"], &web["root"]), (&"7".into(), &"web".into()));
+        assert_eq!((&api["precision"], &api["root"]), (&"5".into(), &"api".into()));
+        assert_eq!(api["boot"], "api", "{mode}: the root of the sites of the pool");
+        assert_ne!(web["pid"], api["pid"], "{mode}");
+        assert_ne!(web["zygote"], api["zygote"], "{mode}: a PHP engine each");
+
+        // A route chooses its pool as well, the same as the virtual host.
+        let routed = json("a.test", "/api/x");
+        assert_eq!((&routed["pid"], &routed["count"]), (&api["pid"], &2.into()), "{mode}");
+        assert_eq!(get_host(&server, "docs.test", "/"), (200, "docs".into()), "{mode}");
+
+        // The requests that wait for a pool do not hold the ones of the other.
+        std::thread::scope(|scope| {
+            let slow = scope.spawn(|| get_host(&server, "a.test", "/?us=1500000"));
+            std::thread::sleep(Duration::from_millis(300));
+            assert_eq!(metric_of(port, "web", "hyperphp_workers_busy"), 1.0, "{mode}");
+            assert_eq!(metric_of(port, "api", "hyperphp_workers_busy"), 0.0, "{mode}");
+            json("api.test", "/x");
+            assert!(!slow.is_finished(), "{mode}");
+            assert_eq!(slow.join().unwrap().0, 200, "{mode}");
+        });
+
+        // The last request counts once its response ended, after the client read it.
+        std::thread::sleep(Duration::from_millis(100));
+        let requests = r#"hyperphp_php_requests_total{status="200"}"#;
+        assert_eq!(metric_of(port, "web", requests), 2.0, "{mode}");
+        assert_eq!(metric_of(port, "api", requests), 3.0, "{mode}");
+        let queued = "hyperphp_php_queue_time_seconds_count";
+        assert_eq!(metric_of(port, "web", queued), 2.0, "{mode}");
+        let ready = client().get(format!("http://{address}/ready")).send().unwrap();
+        assert_eq!(ready.status(), 200, "{mode}");
+        let ready: serde_json::Value = ready.json().unwrap();
+        assert_eq!(ready["workers"], 2, "{mode}: {ready}");
+        assert_eq!(ready["pools"]["api"]["ready"], 1, "{mode}: {ready}");
+        assert_eq!(ready["pools"]["web"]["ready"], 1, "{mode}: {ready}");
+
+        // `SIGHUP` replaces the workers of every pool.
+        server.signal("HUP");
+        std::thread::sleep(Duration::from_secs(1));
+        assert_ne!(json("a.test", "/")["zygote"], web["zygote"], "{mode}");
+        assert_ne!(json("api.test", "/x")["zygote"], api["zygote"], "{mode}");
+    }
+
+    // PHP threads share one engine.
+    if modes().contains(&"threads") {
+        let output = Command::new(env!("CARGO_BIN_EXE_hyperphp"))
+            .args(["--mode", "threads", "--listen", "127.0.0.1:0", "--config", config])
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && log.contains("PHP threads are one pool"),
+            "{log}"
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_pool_without_a_ready_worker_is_not_ready() {
+    let dir = two_pools("pools-ready");
+    // Its script never asks for a request.
+    std::fs::write(dir.join("api/worker.php"), "<?php sleep(60);").unwrap();
+    let config = dir.join("hyperphp.yaml");
+    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let address = format!("127.0.0.1:{port}");
+    let args = ["-n", "--config", config.to_str().unwrap(), "--metrics-listen", &address];
+    let server = Server::start_in(
+        "".as_ref(),
+        "process",
+        &[&args[..], &["--shutdown-timeout", "1s"]].concat(),
+    );
+
+    assert_eq!(get_host(&server, "a.test", "/").0, 200);
+    let ready = client().get(format!("http://{address}/ready")).send().unwrap();
+    assert_eq!(ready.status(), 503);
+    let ready: serde_json::Value = ready.json().unwrap();
+    assert_eq!(ready["pools"]["web"]["ready"], 1, "{ready}");
+    assert_eq!(ready["pools"]["api"]["ready"], 0, "{ready}");
+    drop(server);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn a_wrong_configuration_stops_the_start() {
     for (name, config, expected) in [
-        ("pools", "pools: {a: {}, b: {}}", "only one pool"),
+        (
+            "pools",
+            "pools: {a: {}, b: {}}",
+            "in the default site: several `pools`, and no `php.pool`",
+        ),
+        (
+            "pools-host",
+            "pools: {a: {}, b: {}}\nvirtual_hosts: [{domains: a.test, root: .}]",
+            "in a.test: several `pools`, and no `php.pool`",
+        ),
+        (
+            "pools-start",
+            "root: .\nmode: process\nphp: {pool: a}\npools: {a: {}, b: {worker: missing.php}}",
+            "in the pool b: ",
+        ),
         ("pool", "php: {pool: a}", "the pool `a`"),
         (
             "root",
@@ -1427,8 +1573,17 @@ fn a_wrong_configuration_stops_the_start() {
     }
 }
 
-/// The value of `name` (with its labels) in the metrics of `port`.
+/// The value of `name` (with its labels, but the pool) in the metrics of `port`, for the pool
+/// a server without `pools` has.
 fn metric(port: u16, name: &str) -> f64 {
+    metric_of(port, "default", name)
+}
+
+fn metric_of(port: u16, pool: &str, name: &str) -> f64 {
+    let name = match name.split_once('{') {
+        Some((name, labels)) => format!("{name}{{pool=\"{pool}\",{labels}"),
+        None => format!("{name}{{pool=\"{pool}\"}}"),
+    };
     let metrics = client()
         .get(format!("http://127.0.0.1:{port}/metrics"))
         .send()
@@ -1437,7 +1592,7 @@ fn metric(port: u16, name: &str) -> f64 {
         .unwrap();
     metrics
         .lines()
-        .find_map(|line| line.strip_prefix(name)?.strip_prefix(' ')?.parse().ok())
+        .find_map(|line| line.strip_prefix(&*name)?.strip_prefix(' ')?.parse().ok())
         .unwrap_or_else(|| panic!("no {name} in\n{metrics}"))
 }
 
@@ -2611,6 +2766,37 @@ fn metrics_count_every_request_by_route_without_traces() {
             "{mode}: no trace without --trace"
         );
     }
+}
+
+#[test]
+fn exported_metrics_have_their_pool() {
+    let dir = two_pools("pools-otlp");
+    let config = dir.join("hyperphp.yaml");
+    let collector = Collector::start();
+    let endpoint = collector.endpoint();
+    let server = Server::start_with_env(
+        "".as_ref(),
+        "process",
+        &["-n", "--config", config.to_str().unwrap(), "--export-metrics"],
+        &[
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", &endpoint),
+            ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json"),
+            ("OTEL_METRIC_EXPORT_INTERVAL", "100"),
+        ],
+    );
+    assert_eq!(get_host(&server, "a.test", "/").0, 200);
+    assert_eq!(get_host(&server, "api.test", "/x").0, 200);
+
+    for (name, value) in [("hyperphp.workers", "asInt"), ("hyperphp.queue.duration", "count")] {
+        for pool in ["api", "web"] {
+            let points = collector.wait_metric(name, |point| {
+                attribute(point, "hyperphp.pool").as_deref() == Some(pool) && number(&point[value]) == Some(1.0)
+            });
+            assert!(!points.is_empty(), "{name} of {pool}");
+        }
+    }
+    drop(server);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

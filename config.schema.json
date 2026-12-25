@@ -140,7 +140,7 @@
       ]
     },
     "pools": {
-      "description": "The PHP workers, by name: one pool for now.",
+      "description": "The PHP workers, by name. A site chooses its pool with `php.pool` when there are several.",
       "type": "object",
       "additionalProperties": {
         "$ref": "#/$defs/Pool"

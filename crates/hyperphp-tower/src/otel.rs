@@ -220,22 +220,25 @@ pub(crate) struct Meters {
     duration: Histogram<f64>,
     queue: Histogram<f64>,
     active: UpDownCounter<i64>,
+    /// `hyperphp.pool`, on the metrics of the pool.
+    pool: [KeyValue; 1],
     /// Read at each export, as long as the meter provider lives.
-    _pool: [ObservableGauge<u64>; 4],
+    _gauges: [ObservableGauge<u64>; 4],
 }
 
 impl Meters {
     /// With the meter provider of the process as it is now.
     pub(crate) fn new(pool: &Pool) -> Self {
         let meter = global::meter("hyperphp");
+        let attributes = [KeyValue::new("hyperphp.pool", pool.name().to_owned())];
         let gauge =
             |name: &'static str, unit: &'static str, description: &'static str, read: fn(&PoolStats) -> usize| {
-                let pool = pool.clone();
+                let (pool, attributes) = (pool.clone(), attributes.clone());
                 meter
                     .u64_observable_gauge(name)
                     .with_unit(unit)
                     .with_description(description)
-                    .with_callback(move |observer| observer.observe(read(&pool.stats()) as u64, &[]))
+                    .with_callback(move |observer| observer.observe(read(&pool.stats()) as u64, &attributes))
                     .build()
             };
         Self {
@@ -256,7 +259,8 @@ impl Meters {
                 .with_unit("{request}")
                 .with_description("Number of active HTTP server requests.")
                 .build(),
-            _pool: [
+            pool: attributes.clone(),
+            _gauges: [
                 gauge("hyperphp.workers", "{worker}", "PHP workers.", |stats| stats.workers),
                 gauge(
                     "hyperphp.workers.ready",
@@ -316,7 +320,7 @@ impl RequestMeter {
     pub(crate) fn respond(&mut self, status: StatusCode, route: Option<&str>, queue_time: Option<Duration>) {
         self.responded = true;
         if let Some(queue_time) = queue_time {
-            self.meters.queue.record(queue_time.as_secs_f64(), &[]);
+            self.meters.queue.record(queue_time.as_secs_f64(), &self.meters.pool);
         }
         self.attributes
             .push(KeyValue::new("http.response.status_code", i64::from(status.as_u16())));

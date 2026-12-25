@@ -4,7 +4,6 @@
 use std::path::{Path, PathBuf};
 
 use http::{HeaderName, HeaderValue};
-use hyperphp_tower::PhpLayer;
 use tower::Layer;
 
 use crate::{
@@ -15,6 +14,7 @@ use crate::{
         site::{self, SiteOptions},
     },
     files::StaticFiles,
+    pools::PhpPool,
     resolve::Routes,
     router::{Host, Router},
     sendfile::{Sendfile, SendfileConfig},
@@ -35,12 +35,10 @@ pub struct Site {
 
 pub type Sites = Router<Site>;
 
-/// The sites of `config`. Their PHP requests go through `php`, to the worker script `worker` in
-/// worker mode.
-pub fn build(config: &Config, php: &PhpLayer<()>, worker: Option<&Path>) -> Result<Sites, String> {
+/// The sites of `config`. The PHP requests of each go to its pool, one of `pools`.
+pub fn build(config: &Config, pools: &[PhpPool]) -> Result<Sites, String> {
     let mut builder = Builder {
-        php,
-        worker,
+        pools,
         access_logs: Vec::new(),
     };
     let mut sites = Router::new(builder.host(&config.site)?);
@@ -72,8 +70,7 @@ pub fn document_root(root: &Path) -> Result<PathBuf, String> {
 }
 
 struct Builder<'a> {
-    php: &'a PhpLayer<()>,
-    worker: Option<&'a Path>,
+    pools: &'a [PhpPool],
     /// The ones started: the sites with the same configuration share one, with its thread.
     access_logs: Vec<(AccessLogConfig, AccessLog)>,
 }
@@ -121,7 +118,9 @@ impl Builder<'_> {
             .collect::<Result<_, String>>()?;
 
         Ok(Site {
-            app: root.map(|root| self.app(root, options, compress.is_some())),
+            app: root
+                .map(|root| self.app(root, options, compress.is_some()))
+                .transpose()?,
             access_log,
             compress,
             sendfile,
@@ -129,24 +128,32 @@ impl Builder<'_> {
         })
     }
 
-    fn app(&self, root: PathBuf, options: &SiteOptions, precompressed: bool) -> App {
+    fn app(&self, root: PathBuf, options: &SiteOptions, precompressed: bool) -> Result<App, String> {
         let php = options.php.enabled != Some(false);
         let files = StaticFiles::new(&root, precompressed, php);
+        // A site without PHP may name no pool: its layer hands every request to the files.
+        let name = options.php.options.pool.as_ref();
+        let pool = self
+            .pools
+            .iter()
+            .find(|pool| name.is_none_or(|name| pool.name == *name))
+            .ok_or("no pool of PHP workers")?;
         let routes = match php {
             true => Routes::new(
                 root.clone(),
                 options.php.options.index.clone().unwrap_or_default(),
                 options.php.options.fallback.clone(),
-                self.worker
-                    .map(|worker| (worker.to_path_buf(), script_name(worker, &root))),
+                pool.worker
+                    .as_ref()
+                    .map(|worker| (worker.clone(), script_name(worker, &root))),
             ),
             false => Routes::static_files(root),
         };
-        let mut layer = self.php.with_resolver(routes);
+        let mut layer = pool.layer.with_resolver(routes);
         if let Some(size) = options.http.body_buffer_size {
             layer = layer.body_buffer_size(usize::try_from(size.0).unwrap_or(usize::MAX));
         }
-        layer.layer(files)
+        Ok(layer.layer(files))
     }
 
     fn access_log(&mut self, config: Option<&AccessLogConfig>) -> Result<AccessLog, String> {

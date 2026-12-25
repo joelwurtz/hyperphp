@@ -247,12 +247,35 @@ pub struct Config {
     #[arg(skip)]
     pub virtual_hosts: Vec<Site>,
 
+    /// The PHP workers: the options, over the pools of the configuration file.
+    #[arg(skip)]
+    pub pools: Vec<PoolConfig>,
+
     /// The configuration file read, and the keys of it the server does not know.
     #[arg(skip)]
     pub file: Option<(PathBuf, Vec<String>)>,
 }
 
-impl Config {
+/// A pool of PHP workers.
+#[derive(Debug, Clone)]
+pub struct PoolConfig {
+    pub name: String,
+    pub workers: Option<units::WorkerCount>,
+    pub idle_timeout: Duration,
+    pub max_requests: u64,
+    pub max_memory: Option<ByteSize>,
+    pub slowlog: Option<Duration>,
+    pub slowlog_max_frames: usize,
+    pub queue_size: usize,
+    pub queue_timeout: Duration,
+    /// Absolute, or relative to the document root when an option gives it.
+    pub worker: Option<PathBuf>,
+    pub php_ini: Option<PathBuf>,
+    pub no_php_ini: bool,
+    pub defines: Vec<String>,
+}
+
+impl PoolConfig {
     /// The workers at the start.
     pub fn workers(&self) -> usize {
         match self.workers {
@@ -261,6 +284,13 @@ impl Config {
             None => cpus() * 2,
         }
         .max(1)
+    }
+}
+
+impl Config {
+    /// The default site, then the virtual hosts.
+    pub fn sites(&self) -> impl Iterator<Item = &Site> {
+        std::iter::once(&self.site).chain(&self.virtual_hosts)
     }
 
     pub fn io_threads(&self) -> usize {
@@ -360,6 +390,84 @@ impl Config {
         }
     }
 
+    /// The pool `name`: `file`, under the options `given`, over the defaults of the others.
+    fn pool(
+        &self,
+        name: String,
+        file: file::Pool,
+        given: &impl Fn(&str) -> bool,
+        path: &impl Fn(PathBuf) -> PathBuf,
+    ) -> Result<PoolConfig, String> {
+        macro_rules! option {
+            ($id:ident, $value:expr) => {
+                match $value {
+                    Some(value) if !given(stringify!($id)) => value.into(),
+                    _ => self.$id.clone(),
+                }
+            };
+        }
+        let (mut php_ini, mut no_php_ini) = (self.php_ini.clone(), self.no_php_ini);
+        if !given("php_ini") && !given("no_php_ini") {
+            match file.php_ini {
+                Some(file::PhpIni::None(false)) => no_php_ini = true,
+                Some(file::PhpIni::None(true)) => return Err("`php_ini` is a path or `false`".into()),
+                Some(file::PhpIni::Path(ini)) => php_ini = Some(path(ini)),
+                None => {}
+            }
+        }
+        // The options win: they come after.
+        let mut defines = file
+            .ini
+            .iter()
+            .map(|(name, value)| format!("{name}={}", value.to_ini()))
+            .collect::<Vec<_>>();
+        defines.extend_from_slice(&self.defines);
+        let slowlog = file.slowlog.unwrap_or_default();
+
+        Ok(PoolConfig {
+            name,
+            workers: option!(workers, file.workers),
+            idle_timeout: option!(worker_idle_timeout, file.idle_timeout),
+            max_requests: option!(max_requests, file.max_requests),
+            max_memory: option!(max_memory, file.max_memory),
+            slowlog: option!(slowlog, slowlog.timeout),
+            slowlog_max_frames: option!(slowlog_max_frames, slowlog.max_frames),
+            queue_size: option!(queue_size, file.queue.size),
+            queue_timeout: option!(queue_timeout, file.queue.timeout),
+            worker: option!(worker, file.worker.map(path)),
+            php_ini,
+            no_php_ini,
+            defines,
+        })
+    }
+
+    /// Gives the only pool to the sites that name none, and checks the ones they name.
+    fn choose_pools(&mut self) -> Result<(), String> {
+        let names = self.pools.iter().map(|pool| pool.name.clone()).collect::<Vec<_>>();
+        for site in std::iter::once(&mut self.site).chain(&mut self.virtual_hosts) {
+            let domain = site
+                .domains
+                .first()
+                .map_or("the default site", |domain| domain)
+                .to_owned();
+            for options in site.all_options_mut() {
+                let served = options.root.is_some() && options.php.enabled != Some(false);
+                match (&options.php.options.pool, names.as_slice()) {
+                    (Some(name), _) if names.contains(name) => {}
+                    (Some(name), _) => {
+                        return Err(format!("the pool `{name}` of a `php` section is not in `pools`"));
+                    }
+                    (None, [only]) => options.php.options.pool = Some(only.clone()),
+                    (None, _) if served => {
+                        return Err(format!("in {domain}: several `pools`, and no `php.pool` to choose one"));
+                    }
+                    (None, _) => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Takes what `file` sets, unless an option `given` sets it. Its paths are relative to `base`.
     fn merge(
         &mut self,
@@ -400,53 +508,21 @@ impl Config {
             .map(|host| Site::virtual_host(host, &self.site, &path))
             .collect();
 
-        let mut pools = file.pools.into_iter();
-        let (pool_name, pool) = pools.next().unzip();
-        if pools.next().is_some() {
-            return Err("only one pool of `pools` is supported for now".into());
+        let mut pools = file.pools;
+        if pools.is_empty() {
+            pools.insert("default".into(), file::Pool::default());
         }
-        for site in std::iter::once(&self.site).chain(&self.virtual_hosts) {
-            for name in site
-                .all_options()
-                .filter_map(|options| options.php.options.pool.as_ref())
-            {
-                if pool_name.as_ref() != Some(name) {
-                    return Err(format!("the pool `{name}` of a `php` section is not in `pools`"));
-                }
-            }
+        if pools.len() > 1 && given("worker") {
+            return Err("`--worker` is for one pool: set the `worker` of each of `pools`".into());
         }
-        let pool: file::Pool = pool.unwrap_or_default();
+        self.pools = pools
+            .into_iter()
+            .map(|(name, pool)| self.pool(name, pool, &given, &path))
+            .collect::<Result<_, _>>()?;
+        self.choose_pools()?;
 
         take!(listen, file.listen);
         take!(mode, file.mode);
-        take!(worker, pool.worker.map(|worker| Some(path(worker))));
-        if !given("php_ini") && !given("no_php_ini") {
-            match pool.php_ini {
-                Some(file::PhpIni::None(false)) => self.no_php_ini = true,
-                Some(file::PhpIni::None(true)) => return Err("`php_ini` is a path or `false`".into()),
-                Some(file::PhpIni::Path(ini)) => self.php_ini = Some(path(ini)),
-                None => {}
-            }
-        }
-        // The options win: they come after.
-        let mut defines = pool
-            .ini
-            .iter()
-            .map(|(name, value)| format!("{name}={}", value.to_ini()))
-            .collect::<Vec<_>>();
-        defines.append(&mut self.defines);
-        self.defines = defines;
-
-        take!(workers, pool.workers.map(Some));
-        take!(worker_idle_timeout, pool.idle_timeout);
-        take!(max_requests, pool.max_requests);
-        take!(max_memory, pool.max_memory.map(Some));
-        if let Some(slowlog) = pool.slowlog {
-            take!(slowlog, slowlog.timeout.map(Some));
-            take!(slowlog_max_frames, slowlog.max_frames);
-        }
-        take!(queue_size, pool.queue.size);
-        take!(queue_timeout, pool.queue.timeout);
         take!(io_threads, file.io_threads.map(Some));
         take!(header_read_timeout, file.header_read_timeout);
         self.trusted_proxies = file.trusted_proxies;

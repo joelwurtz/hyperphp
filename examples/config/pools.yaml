@@ -1,0 +1,39 @@
+# yaml-language-server: $schema=../../config.schema.json
+
+# Several pools of PHP workers, as php-fpm: each has its own workers, queue, php.ini and opcache. A
+# site or a route chooses its own with `php.pool`. In `process` mode only.
+
+listen: [":8080"]
+mode: process
+
+root: /srv/shop/public
+php: { pool: web } # also for the routes and the virtual hosts that name no other
+
+pools:
+  web:
+    workers: 8..32
+    ini: { memory_limit: 256M }
+
+  # Few workers with a lot of memory: the long requests never take the ones of the site.
+  exports:
+    workers: 2
+    ini: { memory_limit: 2G, max_execution_time: 600 }
+    queue: { size: 20, timeout: 60s }
+
+  # Another application, in worker mode.
+  api:
+    workers: 8
+    worker: /srv/api/public/index.php
+    max_requests: 10000
+
+routes:
+  - path: { prefix: /admin/export }
+    php: { pool: exports }
+
+virtual_hosts:
+  - domains: [api.example.com]
+    root: /srv/api/public
+    php: { pool: api }
+
+metrics:
+  listen: 127.0.0.1:9100 # each metric has its pool in the label `pool`
