@@ -2004,6 +2004,21 @@ fn worker_starts_again_after_a_failure() {
 }
 
 #[test]
+fn filter_input_reads_the_server_variables() {
+    for mode in modes() {
+        let server = Server::start(mode, &["--workers", "1"]);
+        let get = |value: &str| -> serde_json::Value {
+            let request = client().get(server.url("/filter.php?a=1")).header("X-Custom", value);
+            request.send().unwrap().json().unwrap()
+        };
+        for value in ["one", "two"] {
+            let expected = serde_json::json!({"method": "GET", "header": value, "server": value, "get": 1});
+            assert_eq!(get(value), expected, "{mode}");
+        }
+    }
+}
+
+#[test]
 fn worker_waits_without_a_time_limit() {
     for mode in modes() {
         let server = Server::start(

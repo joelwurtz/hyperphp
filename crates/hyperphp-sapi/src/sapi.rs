@@ -10,8 +10,8 @@ use std::{
 use ext_php_rs::{
     builders::SapiBuilder,
     ffi::{
-        ZEND_RESULT_CODE_FAILURE, ZEND_RESULT_CODE_SUCCESS, ext_php_rs_sapi_globals, php_register_variable_safe,
-        sapi_header_struct, sapi_headers_struct, sapi_send_headers,
+        PARSE_SERVER, ZEND_RESULT_CODE_FAILURE, ZEND_RESULT_CODE_SUCCESS, ext_php_rs_sapi_globals,
+        php_register_variable_safe, sapi_header_struct, sapi_headers_struct, sapi_module, sapi_send_headers,
     },
     sapi::SapiModule,
     types::Zval,
@@ -228,16 +228,30 @@ extern "C" fn register_server_variables(track_vars: *mut Zval) {
     // SAFETY: `track_vars` is the array PHP passed.
     unsafe { crate::env::import(track_vars.cast()) };
 
+    // SAFETY: PHP is started: its SAPI module does not change any more.
+    let input_filter = unsafe { sapi_module.input_filter };
+
     for (name, value) in context.server_vars.iter() {
+        let name = name.as_ptr().cast::<c_char>();
+        let mut filtered = value.as_ptr().cast::<c_char>().cast_mut();
+        let mut len = value.len();
+
         // SAFETY: `name` is NUL terminated, `value` has `value.len()` bytes and `track_vars` is
-        // the array PHP passed. PHP copies the name and the value.
+        // the array PHP passed. PHP copies the name and the value. The filter extension keeps the
+        // value for `filter_input()` and registers it itself, then returns 0. It only replaces
+        // `filtered` for `parse_str()`.
         unsafe {
-            php_register_variable_safe(
-                name.as_ptr().cast::<c_char>().cast_mut(),
-                value.as_ptr().cast::<c_char>(),
-                value.len(),
-                track_vars.cast(),
-            );
+            if input_filter.is_none_or(|filter| {
+                filter(
+                    PARSE_SERVER as c_int,
+                    name,
+                    &raw mut filtered,
+                    value.len(),
+                    &raw mut len,
+                ) != 0
+            }) {
+                php_register_variable_safe(name.cast_mut(), filtered, len, track_vars.cast());
+            }
         }
     }
 }
