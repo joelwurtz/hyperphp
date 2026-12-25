@@ -1,0 +1,51 @@
+# Several sites on one server. A virtual host takes from the top of the file what it does not set,
+# and a route from its virtual host. The most specific domain and path win, whatever their order.
+
+listen: [":80", "127.0.0.1:8081"]
+
+# For every site. There is no `root` here: a domain without a virtual host gets a 404.
+php: { fallback: index.php }
+http: { compress: true }
+headers: { X-Content-Type-Options: nosniff }
+access_log: { output: file, path: /var/log/hyperphp/access.log }
+
+pools:
+  app: { workers: 8..32 } # shared by the sites
+
+virtual_hosts:
+  # An application, with its assets.
+  - domains: [example.com, www.example.com]
+    root: /srv/www/public
+    routes:
+      - path: { prefix: /build }
+        php: false
+        headers: { Cache-Control: "public, max-age=31536000, immutable" }
+      - path: { exact: /health }
+        access_log: false
+
+  # Every other subdomain, as one site per customer: the application reads HTTP_HOST.
+  - domains: ["*.example.com"]
+    root: /srv/customers/public
+    access_log: { output: file, format: json, path: /var/log/hyperphp/customers.log }
+
+  # Large uploads, and private files that PHP allows then the server sends (X-Sendfile).
+  - domains: [files.example.com]
+    root: /srv/files/public
+    http:
+      body_buffer_size: 8M
+      sendfile: { roots: [/srv/files/private] }
+
+  # A static site: no PHP, index.html for the directories.
+  - domains: [docs.example.com]
+    root: /srv/docs
+    php: false
+
+  # An old application without a front controller: a path that matches no file is a 404.
+  - domains: [old.example.com]
+    root: /srv/old
+    php: { fallback: "" }
+    http: { compress: false }
+
+  # Any other domain, on this listener only.
+  - domains: [":8081"]
+    root: /srv/admin/public

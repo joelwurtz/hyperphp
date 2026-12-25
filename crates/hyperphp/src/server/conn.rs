@@ -11,7 +11,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use super::{App, ConnInfo, ServerOptions};
+use super::{ConnInfo, ServerOptions};
 
 /// Runs the tasks of a connection (h2 streams) on the thread of the connection.
 #[derive(Clone, Copy)]
@@ -51,7 +51,6 @@ pub fn builder(header_read_timeout: Duration) -> Builder {
 pub async fn serve<IO>(
     io: IO,
     info: ConnInfo,
-    app: App,
     options: Arc<ServerOptions>,
     builder: Rc<Builder>,
     shutdown: CancellationToken,
@@ -73,8 +72,8 @@ pub async fn serve<IO>(
                 first_request.notify_one();
             }
 
-            let (app, info, options) = (app.clone(), info.clone(), options.clone());
-            async move { crate::pipeline::call(app, request, &info, &options.http).await }
+            let (info, options) = (info.clone(), options.clone());
+            async move { crate::pipeline::call(request, &info, &options.http).await }
         })
     };
 

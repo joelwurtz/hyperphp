@@ -1,5 +1,6 @@
 mod file;
 pub mod log;
+pub mod site;
 pub mod units;
 
 use std::{path::PathBuf, time::Duration};
@@ -7,7 +8,8 @@ use std::{path::PathBuf, time::Duration};
 use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum, parser::ValueSource};
 use serde::Deserialize;
 
-use crate::listener::ListenAddr;
+use crate::{access_log::AccessLogConfig, listener::ListenAddr};
+use site::{HttpOptions, Merge, PhpOptions, SendfileOptions, Site, SiteOptions, Toggle, Whole};
 use units::{ByteSize, parse_duration};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Deserialize)]
@@ -23,7 +25,8 @@ pub enum Mode {
 
 /// A PHP application server: serves HTTP and runs PHP in the same binary.
 ///
-/// The options win over the configuration file: `--config`, or the first `hyperphp.yaml`,
+/// The options win over the top of the configuration file, not over its virtual hosts and its
+/// routes: `--config`, or the first `hyperphp.yaml`,
 /// `.yml`, `.json` or `.toml` found in `./`, `~/.config/hyperphp/` then `/etc/hyperphp/`.
 #[derive(Debug, Clone, Parser)]
 #[command(name = "hyperphp", version)]
@@ -181,10 +184,6 @@ pub struct Config {
     #[arg(long, value_name = "NETWORK")]
     pub trusted_proxy: Vec<String>,
 
-    /// The access log, from `--access-log` or the configuration file.
-    #[arg(skip)]
-    pub access_log_config: Option<crate::access_log::AccessLogConfig>,
-
     /// The trusted proxies, from `--trusted-proxy` or the configuration file.
     #[arg(skip)]
     pub trusted_proxies: Option<crate::proxy::TrustedProxiesConfig>,
@@ -195,10 +194,6 @@ pub struct Config {
     #[arg(long)]
     pub compress: bool,
 
-    /// The levels of `http.compress` in the configuration file.
-    #[arg(skip)]
-    pub compress_levels: crate::compress::Levels,
-
     /// Send the file a PHP response names in `X-Sendfile`, from a directory of `--sendfile-root`
     /// (the document root by default). PHP gets `X-Sendfile-Type: X-Sendfile`, as Symfony's
     /// `BinaryFileResponse` reads it.
@@ -208,10 +203,6 @@ pub struct Config {
     /// A directory the files of `X-Sendfile` may come from. Repeatable.
     #[arg(long, value_name = "DIRECTORY")]
     pub sendfile_root: Vec<PathBuf>,
-
-    /// `X-Sendfile`, from `--sendfile` or the configuration file.
-    #[arg(skip)]
-    pub sendfile_config: Option<crate::sendfile::SendfileConfig>,
 
     /// Log each request to `stdout`, `stderr` or a file, in the combined log format.
     #[arg(long, value_name = "OUTPUT")]
@@ -251,6 +242,14 @@ pub struct Config {
     #[arg(skip)]
     pub log: Vec<log::LogOutput>,
 
+    /// The site of the requests no virtual host takes: the options, over the top of the
+    /// configuration file.
+    #[arg(skip)]
+    pub site: Site,
+
+    #[arg(skip)]
+    pub virtual_hosts: Vec<Site>,
+
     /// The configuration file read, and the keys of it the server does not know.
     #[arg(skip)]
     pub file: Option<(PathBuf, Vec<String>)>,
@@ -285,16 +284,61 @@ impl Config {
             true => None,
             false => file::find(config.config.as_deref())?,
         };
-        let Some(path) = path else {
-            config.options();
-            return Ok(config);
-        };
-        let (file, ignored) = file::read(&path)?;
         let given = |id: &str| matches.value_source(id) == Some(ValueSource::CommandLine);
-        config.merge(file, path.parent().unwrap_or(std::path::Path::new(".")), given)?;
-        config.file = Some((path, ignored));
+        match path {
+            Some(path) => {
+                let (file, ignored) = file::read(&path)?;
+                // `hyperphp.yaml` alone has an empty parent: the current directory.
+                let base = path.parent().filter(|base| !base.as_os_str().is_empty());
+                let base = base.unwrap_or(std::path::Path::new("."));
+                config.merge(file, base, given)?;
+                config.file = Some((path, ignored));
+            }
+            None => config.merge(file::FileConfig::default(), std::path::Path::new("."), given)?,
+        }
         config.options();
         Ok(config)
+    }
+
+    /// The options of a site among the ones of the command line, when `take` accepts them.
+    fn site_options(&self, take: impl Fn(&str) -> bool) -> SiteOptions {
+        fn switch<T>(on: bool, options: T) -> Toggle<T> {
+            Toggle {
+                enabled: on.then_some(true),
+                options,
+            }
+        }
+        let sendfile_roots =
+            (take("sendfile_root") && !self.sendfile_root.is_empty()).then(|| self.sendfile_root.clone());
+        let access_log = self.access_log.as_deref().filter(|_| take("access_log"));
+
+        SiteOptions {
+            root: take("root").then(|| self.root.clone()),
+            php: Toggle {
+                enabled: None,
+                options: PhpOptions {
+                    pool: None,
+                    index: take("index").then(|| self.index.clone()),
+                    fallback: take("fallback").then(|| self.fallback.clone()),
+                },
+            },
+            http: HttpOptions {
+                compress: switch(self.compress && take("compress"), Whole(None)),
+                sendfile: switch(
+                    (self.sendfile && take("sendfile")) || sendfile_roots.is_some(),
+                    SendfileOptions {
+                        header: None,
+                        roots: sendfile_roots,
+                    },
+                ),
+                body_buffer_size: take("body_buffer_size").then_some(self.body_buffer_size),
+            },
+            headers: Default::default(),
+            access_log: switch(
+                access_log.is_some(),
+                Whole(access_log.map(AccessLogConfig::from_option)),
+            ),
+        }
     }
 
     /// What the options set over the sections of the file.
@@ -307,15 +351,6 @@ impl Config {
         }
         if !self.watch.is_empty() {
             self.watch_config.get_or_insert_default().paths = self.watch.clone();
-        }
-        if self.sendfile || !self.sendfile_root.is_empty() {
-            let sendfile = self.sendfile_config.get_or_insert_default();
-            if !self.sendfile_root.is_empty() {
-                sendfile.roots = self.sendfile_root.clone();
-            }
-        }
-        if let Some(output) = &self.access_log {
-            self.access_log_config = Some(crate::access_log::AccessLogConfig::from_option(output));
         }
         if !self.trusted_proxy.is_empty() {
             let ips = self
@@ -344,62 +379,80 @@ impl Config {
                 }
             };
         }
+        let base = std::path::absolute(base).map_err(|err| format!("cannot find {}: {err}", base.display()))?;
         let path = |p: PathBuf| if p.is_relative() { base.join(p) } else { p };
 
-        take!(root, file.root.map(path));
+        let mut options = SiteOptions {
+            root: file.root,
+            php: file.php,
+            http: file.http,
+            headers: file.headers,
+            access_log: file.access_log,
+        };
+        options.rebase(&path);
+        let mut defaults = self.site_options(|id| !given(id));
+        if !file.virtual_hosts.is_empty() {
+            // The current directory is not what the other domains ask for.
+            defaults.root = None;
+        }
+        let options = self.site_options(&given).over(&options.over(&defaults));
+        self.virtual_hosts = file
+            .virtual_hosts
+            .into_iter()
+            .map(|host| Site::virtual_host(host, &options, &path))
+            .collect();
+        self.site = Site::new(options, file.routes, &path);
+
+        let mut pools = file.pools.into_iter();
+        let (pool_name, pool) = pools.next().unzip();
+        if pools.next().is_some() {
+            return Err("only one pool of `pools` is supported for now".into());
+        }
+        for site in std::iter::once(&self.site).chain(&self.virtual_hosts) {
+            for name in site
+                .all_options()
+                .filter_map(|options| options.php.options.pool.as_ref())
+            {
+                if pool_name.as_ref() != Some(name) {
+                    return Err(format!("the pool `{name}` of a `php` section is not in `pools`"));
+                }
+            }
+        }
+        let pool: file::Pool = pool.unwrap_or_default();
+
         take!(listen, file.listen);
-        take!(mode, file.php.mode);
-        take!(worker, file.php.worker.map(Some));
-        take!(index, file.php.index);
-        take!(fallback, file.php.fallback);
+        take!(mode, file.mode);
+        take!(worker, pool.worker.map(|worker| Some(path(worker))));
         if !given("php_ini") && !given("no_php_ini") {
-            match file.php.ini {
+            match pool.php_ini {
                 Some(file::PhpIni::None(false)) => self.no_php_ini = true,
-                Some(file::PhpIni::None(true)) => return Err("`php.ini` is a path or `false`".into()),
+                Some(file::PhpIni::None(true)) => return Err("`php_ini` is a path or `false`".into()),
                 Some(file::PhpIni::Path(ini)) => self.php_ini = Some(path(ini)),
                 None => {}
             }
         }
         // The options win: they come after.
-        let mut defines = file
-            .php
-            .define
+        let mut defines = pool
+            .ini
             .iter()
             .map(|(name, value)| format!("{name}={}", value.to_ini()))
             .collect::<Vec<_>>();
         defines.append(&mut self.defines);
         self.defines = defines;
 
-        take!(workers, file.workers.count.map(Some));
-        take!(worker_idle_timeout, file.workers.idle_timeout);
-        take!(max_requests, file.workers.max_requests);
-        take!(max_memory, file.workers.max_memory.map(Some));
-        if let Some(slowlog) = file.workers.slowlog {
+        take!(workers, pool.workers.map(Some));
+        take!(worker_idle_timeout, pool.idle_timeout);
+        take!(max_requests, pool.max_requests);
+        take!(max_memory, pool.max_memory.map(Some));
+        if let Some(slowlog) = pool.slowlog {
             take!(slowlog, slowlog.timeout.map(Some));
             take!(slowlog_max_frames, slowlog.max_frames);
         }
-        take!(queue_size, file.queue.size);
-        take!(queue_timeout, file.queue.timeout);
-        take!(io_threads, file.http.threads.map(Some));
-        take!(body_buffer_size, file.http.body_buffer_size);
-        take!(header_read_timeout, file.http.header_read_timeout);
-        self.trusted_proxies = file.http.trusted_proxies;
-        match file.http.compress {
-            Some(file::Compress::Enabled(enabled)) => self.compress |= enabled,
-            Some(file::Compress::Levels(levels)) => {
-                self.compress = true;
-                self.compress_levels = levels;
-            }
-            None => {}
-        }
-        self.sendfile_config = file.http.sendfile.map(|mut sendfile| {
-            sendfile.roots = sendfile.roots.into_iter().map(path).collect();
-            sendfile
-        });
-        self.access_log_config = file.access_log.map(|mut log| {
-            log.path = log.path.map(path);
-            log
-        });
+        take!(queue_size, pool.queue.size);
+        take!(queue_timeout, pool.queue.timeout);
+        take!(io_threads, file.io_threads.map(Some));
+        take!(header_read_timeout, file.header_read_timeout);
+        self.trusted_proxies = file.trusted_proxies;
         take!(metrics_listen, file.metrics.map(|m| Some(m.listen)));
         take!(shutdown_timeout, file.shutdown_timeout);
         if let Some(mut tls) = file.tls {
@@ -458,5 +511,30 @@ impl Config {
             .collect();
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+
+    #[test]
+    fn the_examples_are_valid() {
+        let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/config");
+        let mut count = 0;
+        for example in std::fs::read_dir(&examples).unwrap() {
+            let path = example.unwrap().path();
+            let (file, ignored) = file::read(&path).unwrap();
+            assert!(ignored.is_empty(), "{}: unknown keys {ignored:?}", path.display());
+
+            let mut config = Config::parse_from(["hyperphp"]);
+            config
+                .merge(file, &examples, |_| false)
+                .unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+            count += 1;
+        }
+        assert!(count > 0);
     }
 }

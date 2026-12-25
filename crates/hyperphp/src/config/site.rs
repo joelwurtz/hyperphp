@@ -1,0 +1,334 @@
+//! What a site can set: the top of the configuration file, a virtual host and a route have the
+//! same sections, and each takes from the level above what it does not set.
+
+use std::{collections::BTreeMap, fmt, marker::PhantomData, path::PathBuf};
+
+use serde::{
+    Deserialize, Deserializer,
+    de::{MapAccess, Visitor, value::MapAccessDeserializer},
+};
+
+use super::units::{ByteSize, OneOrMany};
+use crate::{access_log::AccessLogConfig, compress::Levels};
+
+/// Options over the ones of the level above.
+pub trait Merge {
+    /// `self`, with what it does not set taken from `parent`.
+    fn over(self, parent: &Self) -> Self;
+}
+
+impl<T: Clone> Merge for Option<T> {
+    fn over(self, parent: &Self) -> Self {
+        self.or_else(|| parent.clone())
+    }
+}
+
+impl<K: Clone + Ord, V: Clone> Merge for BTreeMap<K, V> {
+    fn over(self, parent: &Self) -> Self {
+        let mut merged = parent.clone();
+        merged.extend(self);
+        merged
+    }
+}
+
+macro_rules! merge {
+    ($type:ident { $($field:ident),+ $(,)? }) => {
+        impl Merge for $type {
+            fn over(self, parent: &Self) -> Self {
+                Self { $($field: Merge::over(self.$field, &parent.$field)),+ }
+            }
+        }
+    };
+}
+
+/// A section that is also a switch: `false`, `true`, or its options, which turn it on. A level that
+/// turns it on again finds the options of the levels above.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Toggle<T> {
+    pub enabled: Option<bool>,
+    pub options: T,
+}
+
+impl<T: Merge> Merge for Toggle<T> {
+    fn over(self, parent: &Self) -> Self {
+        Self {
+            enabled: self.enabled.or(parent.enabled),
+            options: self.options.over(&parent.options),
+        }
+    }
+}
+
+impl<'de, T: Deserialize<'de> + Default> Deserialize<'de> for Toggle<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ToggleVisitor<T>(PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de> + Default> Visitor<'de> for ToggleVisitor<T> {
+            type Value = Toggle<T>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("true, false or the options of the section")
+            }
+
+            fn visit_bool<E>(self, enabled: bool) -> Result<Toggle<T>, E> {
+                Ok(Toggle {
+                    enabled: Some(enabled),
+                    options: T::default(),
+                })
+            }
+
+            fn visit_unit<E>(self) -> Result<Toggle<T>, E> {
+                Ok(Toggle::default())
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Toggle<T>, A::Error> {
+                Ok(Toggle {
+                    enabled: Some(true),
+                    options: T::deserialize(MapAccessDeserializer::new(map))?,
+                })
+            }
+        }
+
+        deserializer.deserialize_any(ToggleVisitor(PhantomData))
+    }
+}
+
+/// Options taken as a whole: a level that sets some replaces the ones above.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Whole<T>(pub Option<T>);
+
+impl<T> Default for Whole<T> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<T: Clone> Merge for Whole<T> {
+    fn over(self, parent: &Self) -> Self {
+        Self(self.0.over(&parent.0))
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Whole<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        T::deserialize(deserializer).map(|value| Self(Some(value)))
+    }
+}
+
+/// The options of a site.
+#[derive(Debug, Clone, Default)]
+pub struct SiteOptions {
+    pub root: Option<PathBuf>,
+    pub php: Toggle<PhpOptions>,
+    pub http: HttpOptions,
+    /// Headers set on the responses.
+    pub headers: BTreeMap<String, String>,
+    pub access_log: Toggle<Whole<AccessLogConfig>>,
+}
+
+merge!(SiteOptions {
+    root,
+    php,
+    http,
+    headers,
+    access_log
+});
+
+impl SiteOptions {
+    /// Makes the paths of the options absolute with `path`.
+    pub fn rebase(&mut self, path: &impl Fn(PathBuf) -> PathBuf) {
+        self.root = self.root.take().map(path);
+        if let Some(log) = &mut self.access_log.options.0 {
+            log.path = log.path.take().map(path);
+        }
+        if let Some(roots) = self.http.sendfile.options.roots.take() {
+            self.http.sendfile.options.roots = Some(roots.into_iter().map(path).collect());
+        }
+    }
+}
+
+/// The `php` section: `false` serves only the static files.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct PhpOptions {
+    /// The pool of `pools` that runs the scripts.
+    pub pool: Option<String>,
+    pub index: Option<String>,
+    pub fallback: Option<String>,
+}
+
+merge!(PhpOptions { pool, index, fallback });
+
+/// The `http` section.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct HttpOptions {
+    pub compress: Toggle<Whole<Levels>>,
+    pub sendfile: Toggle<SendfileOptions>,
+    pub body_buffer_size: Option<ByteSize>,
+}
+
+merge!(HttpOptions {
+    compress,
+    sendfile,
+    body_buffer_size
+});
+
+/// The `http.sendfile` section.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct SendfileOptions {
+    /// The header of the responses with a file: `X-Sendfile` or `X-Accel-Redirect`.
+    pub header: Option<String>,
+    /// The directories the files may come from. Empty: the document root.
+    pub roots: Option<Vec<PathBuf>>,
+}
+
+merge!(SendfileOptions { header, roots });
+
+/// The options of a site for some paths.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Route {
+    pub path: PathMatch,
+    pub root: Option<PathBuf>,
+    pub php: Toggle<PhpOptions>,
+    pub http: HttpOptions,
+    pub headers: BTreeMap<String, String>,
+    pub access_log: Toggle<Whole<AccessLogConfig>>,
+}
+
+impl Route {
+    /// The paths of the route, and its options.
+    pub fn into_parts(self) -> (PathMatch, SiteOptions) {
+        let options = SiteOptions {
+            root: self.root,
+            php: self.php,
+            http: self.http,
+            headers: self.headers,
+            access_log: self.access_log,
+        };
+        (self.path, options)
+    }
+}
+
+/// One of the two.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct PathMatch {
+    pub exact: Option<String>,
+    /// Whole segments: `/api` is not a prefix of `/apiary`.
+    pub prefix: Option<String>,
+}
+
+/// The options of a site for some domains.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct VirtualHost {
+    /// `example.com`, `*.example.com`, or with the listener: `tls://example.com:443`, `:8081`.
+    pub domains: Option<OneOrMany<String>>,
+    pub root: Option<PathBuf>,
+    pub php: Toggle<PhpOptions>,
+    pub http: HttpOptions,
+    pub headers: BTreeMap<String, String>,
+    pub access_log: Toggle<Whole<AccessLogConfig>>,
+    pub routes: Vec<Route>,
+}
+
+/// A site: its options, over the ones of the level above, and the ones of its routes over them.
+#[derive(Debug, Clone, Default)]
+pub struct Site {
+    pub domains: Vec<String>,
+    pub options: SiteOptions,
+    pub routes: Vec<(PathMatch, SiteOptions)>,
+}
+
+impl Site {
+    /// The site with `options`, already over the ones of the level above.
+    pub fn new(options: SiteOptions, routes: Vec<Route>, path: &impl Fn(PathBuf) -> PathBuf) -> Self {
+        let routes = routes
+            .into_iter()
+            .map(|route| {
+                let (paths, mut own) = route.into_parts();
+                own.rebase(path);
+                (paths, own.over(&options))
+            })
+            .collect();
+        Self {
+            domains: Vec::new(),
+            options,
+            routes,
+        }
+    }
+
+    pub fn virtual_host(host: VirtualHost, parent: &SiteOptions, path: &impl Fn(PathBuf) -> PathBuf) -> Self {
+        let mut options = SiteOptions {
+            root: host.root,
+            php: host.php,
+            http: host.http,
+            headers: host.headers,
+            access_log: host.access_log,
+        };
+        options.rebase(path);
+        Self {
+            domains: host.domains.map(OneOrMany::into_vec).unwrap_or_default(),
+            ..Self::new(options.over(parent), host.routes, path)
+        }
+    }
+
+    /// The options of the site, then the ones of its routes.
+    pub fn all_options(&self) -> impl Iterator<Item = &SiteOptions> {
+        std::iter::once(&self.options).chain(self.routes.iter().map(|(_, options)| options))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn site(yaml: &str) -> Site {
+        let host: VirtualHost = serde_yaml::from_str(yaml).unwrap();
+        let parent: Route = serde_yaml::from_str(
+            "root: /srv/app\nphp: {index: app.php, fallback: app.php}\nhttp: {compress: {gzip: 6}}\n\
+             headers: {A: parent, B: parent}\naccess_log: {output: file, path: /var/log/a.log}",
+        )
+        .unwrap();
+        Site::virtual_host(host, &parent.into_parts().1, &|p| PathBuf::from("/base").join(p))
+    }
+
+    #[test]
+    fn a_level_takes_what_it_does_not_set_from_the_one_above() {
+        let site = site(
+            "domains: a.test\nroot: web\nphp: {index: index.php}\nheaders: {B: host}\n\
+             routes: [{path: {prefix: /b}, root: other, headers: {C: route}}]",
+        );
+        assert_eq!(site.domains, ["a.test"]);
+        assert_eq!(site.options.root.as_deref(), Some("/base/web".as_ref()));
+        assert_eq!(site.options.php.options.index.as_deref(), Some("index.php"));
+        assert_eq!(site.options.php.options.fallback.as_deref(), Some("app.php"));
+        assert_eq!(site.options.headers["A"], "parent");
+        assert_eq!(site.options.headers["B"], "host");
+
+        let route = &site.routes[0].1;
+        assert_eq!(route.root.as_deref(), Some("/base/other".as_ref()));
+        assert_eq!(route.php.options.index.as_deref(), Some("index.php"));
+        assert_eq!(route.headers.len(), 3);
+        assert_eq!(route.http.compress.options.0.unwrap().gzip, 6);
+    }
+
+    #[test]
+    fn a_section_turned_on_again_finds_its_options() {
+        let site = site(
+            "php: false\nhttp: {compress: false}\naccess_log: false\n\
+             routes: [{path: {prefix: /b}, php: true, http: {compress: true}, access_log: true}]",
+        );
+        assert_eq!(site.options.php.enabled, Some(false));
+        assert_eq!(site.options.http.compress.enabled, Some(false));
+        assert_eq!(site.options.access_log.enabled, Some(false));
+
+        let route = &site.routes[0].1;
+        assert_eq!(route.php.enabled, Some(true));
+        assert_eq!(route.php.options.fallback.as_deref(), Some("app.php"));
+        assert_eq!(route.http.compress.options.0.unwrap().gzip, 6);
+        assert!(route.access_log.options.0.as_ref().unwrap().path.is_some());
+    }
+}

@@ -5,7 +5,7 @@ use std::net::IpAddr;
 
 use serde::Deserialize;
 
-/// The `http.trusted_proxies` section.
+/// The `trusted_proxies` section.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TrustedProxiesConfig {
@@ -100,7 +100,7 @@ impl TrustedProxies {
 }
 
 /// The host of the request itself: `Host`, or the authority of HTTP/2.
-fn own_host<B>(request: &http::Request<B>) -> Option<&str> {
+pub fn own_host<B>(request: &http::Request<B>) -> Option<&str> {
     request
         .headers()
         .get(http::header::HOST)

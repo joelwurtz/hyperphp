@@ -7,25 +7,28 @@ mod metrics;
 mod pipeline;
 mod proxy;
 mod resolve;
+mod router;
 mod sendfile;
 mod server;
 mod signals;
+mod sites;
 mod tls;
 mod watch;
 
-use std::{process::ExitCode, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    process::ExitCode,
+    time::Duration,
+};
 
 use hyperphp_tower::{Mode as PoolMode, PhpLayer, Pool, otel::TraceConfig};
 use nix::sys::signal::Signal;
 use tokio_util::sync::CancellationToken;
-use tower::Layer;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use crate::{
     config::{Config, Mode},
-    files::StaticFiles,
     listener::Listener,
-    resolve::Routes,
     server::{Server, ServerOptions},
 };
 
@@ -91,16 +94,28 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let root = match config.root.canonicalize() {
-        Ok(root) if root.is_dir() => root,
-        Ok(root) => {
-            tracing::error!("the document root {} is not a directory", root.display());
-            return ExitCode::FAILURE;
-        }
+    let root = match config
+        .site
+        .options
+        .root
+        .as_deref()
+        .map(sites::document_root)
+        .transpose()
+    {
+        Ok(root) => root,
         Err(err) => {
-            tracing::error!("cannot open the document root {}: {err}", config.root.display());
+            tracing::error!("{err}");
             return ExitCode::FAILURE;
         }
+    };
+    let worker = match (config.worker.as_deref(), &root) {
+        (Some(worker), _) if worker.is_absolute() => Some(canonical_script(worker)),
+        (Some(worker), Some(root)) => Some(root.join(worker)),
+        (Some(_), None) => {
+            tracing::error!("`--worker` is relative to a document root, and there is none: set `root`");
+            return ExitCode::FAILURE;
+        }
+        (None, _) => None,
     };
 
     let mut listeners = Vec::with_capacity(config.listen.len());
@@ -196,7 +211,7 @@ fn main() -> ExitCode {
         }
     };
 
-    let pool = match start_pool(&config, &root, mode) {
+    let pool = match start_pool(&config, root.as_deref(), worker.as_deref(), mode) {
         Ok(pool) => pool,
         Err(err) => {
             tracing::error!("cannot start the PHP workers: {err}");
@@ -204,23 +219,8 @@ fn main() -> ExitCode {
         }
     };
 
-    let worker = config.worker.as_ref().map(|worker| {
-        let filename = root.join(worker);
-        let name = filename
-            .strip_prefix(&root)
-            .map_or_else(|_| String::from("/"), |relative| format!("/{}", relative.display()));
-        (filename, name)
-    });
-    let routes = Routes::new(
-        root.clone(),
-        config.index.clone(),
-        Some(config.fallback.clone()),
-        worker,
-    );
     let stopping = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let mut php = PhpLayer::new(pool.clone(), routes)
-        .body_buffer_size(usize::try_from(config.body_buffer_size.0).unwrap_or(usize::MAX))
-        .queue_timeout(config.queue_timeout);
+    let mut php = PhpLayer::new(pool.clone(), ()).queue_timeout(config.queue_timeout);
     for name in &config.trace_redact_query {
         php = php.redact_query_parameter(name);
     }
@@ -238,9 +238,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
-    let app = php.layer(StaticFiles::new(&root, config.compress));
-
-    let http = match http_options(&config, &root) {
+    let http = match http_options(&config, &php, worker.as_deref()) {
         Ok(http) => http,
         Err(err) => {
             tracing::error!("{err}");
@@ -265,7 +263,6 @@ fn main() -> ExitCode {
             tls: tls.as_ref().map(|tls| tls.config.clone()),
             shutdown_timeout: config.shutdown_timeout,
         },
-        app,
         shutdown.clone(),
     );
     let server = match server {
@@ -343,7 +340,22 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn start_pool(config: &Config, root: &std::path::Path, mode: PoolMode) -> Result<Pool, hyperphp_tower::PoolError> {
+/// `script` with its directory canonical, as the document roots, to find it in them. The script
+/// itself may be a link.
+fn canonical_script(script: &Path) -> PathBuf {
+    match (script.parent().map(Path::canonicalize), script.file_name()) {
+        (Some(Ok(directory)), Some(name)) => directory.join(name),
+        _ => script.to_path_buf(),
+    }
+}
+
+/// `root` is the document root of the worker script while it boots.
+fn start_pool(
+    config: &Config,
+    root: Option<&Path>,
+    worker: Option<&Path>,
+    mode: PoolMode,
+) -> Result<Pool, hyperphp_tower::PoolError> {
     // The HTTP threads queue their requests themselves.
     let mut pool = Pool::builder()
         .workers(config.workers())
@@ -372,7 +384,8 @@ fn start_pool(config: &Config, root: &std::path::Path, mode: PoolMode) -> Result
     for define in &config.defines {
         pool = pool.define(define);
     }
-    if let Some(worker) = &config.worker {
+    if let Some(worker) = worker {
+        let root = root.or(worker.parent()).unwrap_or(worker);
         pool = pool.worker_script(root, worker);
     }
     if config.export_logs {
@@ -395,24 +408,14 @@ fn start_pool(config: &Config, root: &std::path::Path, mode: PoolMode) -> Result
     pool.start(mode)
 }
 
-fn http_options(config: &Config, root: &std::path::Path) -> Result<pipeline::HttpOptions, String> {
+fn http_options(config: &Config, php: &PhpLayer<()>, worker: Option<&Path>) -> Result<pipeline::HttpOptions, String> {
     Ok(pipeline::HttpOptions {
         trusted_proxies: config
             .trusted_proxies
             .as_ref()
             .map(proxy::TrustedProxies::new)
             .transpose()?,
-        access_log: config
-            .access_log_config
-            .as_ref()
-            .map(access_log::AccessLog::start)
-            .transpose()?,
-        compress: config.compress.then_some(config.compress_levels),
-        sendfile: config
-            .sendfile_config
-            .as_ref()
-            .map(|sendfile| sendfile::Sendfile::new(sendfile, root))
-            .transpose()?,
+        sites: sites::build(config, php, worker)?,
     })
 }
 

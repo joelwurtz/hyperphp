@@ -48,7 +48,8 @@ impl Server {
 
         let mut child = Command::new(env!("CARGO_BIN_EXE_hyperphp"))
             .envs(env.iter().copied())
-            .arg(root)
+            // No document root when it is empty: the configuration gives them.
+            .args((!root.as_os_str().is_empty()).then_some(root))
             .args(["--listen", &format!("127.0.0.1:{port}"), "--mode", mode])
             // Without the php.ini of the host, unless the test gives one.
             .args(if args.contains(&"-c") || args.contains(&"--config") {
@@ -221,7 +222,7 @@ fn trusted_proxies_give_the_client() {
     let config = temp_file("trusted.yaml");
     std::fs::write(
         &config,
-        "http:\n  trusted_proxies:\n    ips: [127.0.0.1]\n    x_forwarded_host: true\n",
+        "trusted_proxies:\n  ips: [127.0.0.1]\n  x_forwarded_host: true\n",
     )
     .unwrap();
 
@@ -1184,7 +1185,7 @@ fn configuration_file() {
     let config = dir.join("hyperphp.yaml");
     std::fs::write(
         &config,
-        "php:\n  ini: php.ini\n  define:\n    memory_limit: ${HYPERPHP_TEST_MEMORY:-64M}\n    precision: 9\nworkers:\n  count: 1\nunknown_key: true\n",
+        "pools:\n  app:\n    workers: 1\n    php_ini: php.ini\n    ini:\n      memory_limit: ${HYPERPHP_TEST_MEMORY:-64M}\n      precision: 9\nunknown_key: true\n",
     )
     .unwrap();
 
@@ -1207,6 +1208,218 @@ fn configuration_file() {
     }
 
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A directory with these files.
+fn site_dir(name: &str, files: &[(&str, &str)]) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("hyperphp-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for (file, contents) in files {
+        let path = dir.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    }
+    dir.canonicalize().unwrap()
+}
+
+/// The status and the body of `path` for the domain `host`.
+fn get_host(server: &Server, host: &str, path: &str) -> (u16, String) {
+    let response = client().get(server.url(path)).header("Host", host).send().unwrap();
+    (response.status().as_u16(), response.text().unwrap())
+}
+
+#[test]
+fn virtual_hosts_and_routes() {
+    let show = "<?php echo basename(__DIR__), ' ', $_SERVER['DOCUMENT_ROOT'], ' ', $_SERVER['SCRIPT_NAME'];";
+    let dir = site_dir(
+        "vhosts",
+        &[
+            ("main/index.php", show),
+            ("shop/index.php", show),
+            ("shop/build/app.js", "js"),
+            ("shop/build/leak.php", "<?php // secret"),
+            ("shop/health.txt", "up"),
+            ("docs/index.html", "the docs"),
+            (
+                "hyperphp.yaml",
+                "pools: {app: {workers: 1}}\n\
+                 root: main\n\
+                 headers: {X-Site: main, X-Server: test}\n\
+                 access_log: {output: file, path: access.log}\n\
+                 virtual_hosts:\n\
+                 - domains: [shop.test, '*.shop.test']\n  \
+                   root: shop\n  \
+                   php: {pool: app}\n  \
+                   headers: {X-Site: shop}\n  \
+                   routes:\n  \
+                   - path: {exact: /health.txt}\n    \
+                     access_log: false\n  \
+                   - path: {prefix: /build}\n    \
+                     php: false\n    \
+                     headers: {Cache-Control: immutable}\n\
+                 - domains: docs.test\n  \
+                   root: docs\n  \
+                   php: false\n",
+            ),
+        ],
+    );
+    let config = dir.join("hyperphp.yaml");
+    let log = dir.join("access.log");
+
+    for mode in modes() {
+        let _ = std::fs::remove_file(&log);
+        let server = Server::start_in("".as_ref(), mode, &["-n", "--config", config.to_str().unwrap()]);
+        let page = |site: &str| (200, format!("{site} {}/{site} /index.php", dir.display()));
+
+        assert_eq!(get_host(&server, "unknown.test", "/a"), page("main"), "{mode}");
+        assert_eq!(get_host(&server, "shop.test", "/a"), page("shop"), "{mode}");
+        assert_eq!(get_host(&server, "FR.shop.test:80", "/a"), page("shop"), "{mode}");
+        assert_eq!(get_host(&server, "docs.test", "/"), (200, "the docs".into()), "{mode}");
+
+        // A route without PHP: neither the fallback nor the source of a script.
+        assert_eq!(get_host(&server, "shop.test", "/build/app.js"), (200, "js".into()));
+        assert_eq!(get_host(&server, "shop.test", "/build/missing.js").0, 404);
+        assert_eq!(get_host(&server, "shop.test", "/build/leak.php"), (404, String::new()));
+        assert_eq!(
+            get_host(&server, "shop.test", "//%62uild/leak.php"),
+            (404, String::new())
+        );
+        assert_eq!(get_host(&server, "shop.test", "/health.txt"), (200, "up".into()));
+
+        let headers = |host: &str, path: &str| {
+            let response = client().get(server.url(path)).header("Host", host).send().unwrap();
+            let header = |name| {
+                response
+                    .headers()
+                    .get(name)
+                    .map(|v: &reqwest::header::HeaderValue| v.to_str().unwrap().to_owned())
+            };
+            (header("x-site"), header("x-server"), header("cache-control"))
+        };
+        let some = |value: &str| Some(value.to_owned());
+        assert_eq!(headers("main.test", "/"), (some("main"), some("test"), None), "{mode}");
+        assert_eq!(headers("shop.test", "/"), (some("shop"), some("test"), None), "{mode}");
+        assert_eq!(
+            headers("shop.test", "/build/app.js"),
+            (some("shop"), some("test"), some("immutable")),
+            "{mode}"
+        );
+
+        // The sites share the log they inherit, except the route that has none.
+        let lines = wait_lines(&log, 11);
+        assert_eq!(lines.len(), 11, "{mode}: {lines:#?}");
+        assert!(
+            !lines.iter().any(|line| line.contains("/health.txt")),
+            "{mode}: {lines:#?}"
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_domain_without_a_site_is_not_found() {
+    let dir = site_dir(
+        "nosite",
+        &[
+            ("a/index.php", "<?php echo 'a';"),
+            (
+                "hyperphp.yaml",
+                "pools: {app: {workers: 1}}\nvirtual_hosts: [{domains: a.test, root: a}]\n",
+            ),
+        ],
+    );
+    let config = dir.join("hyperphp.yaml");
+
+    for mode in modes() {
+        let server = Server::start_in("".as_ref(), mode, &["-n", "--config", config.to_str().unwrap()]);
+        assert_eq!(get_host(&server, "a.test", "/"), (200, "a".into()), "{mode}");
+        assert_eq!(get_host(&server, "b.test", "/"), (404, String::new()), "{mode}");
+        // Not the current directory of the server.
+        assert_eq!(get_host(&server, "b.test", "/Cargo.toml").0, 404, "{mode}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn virtual_hosts_with_a_worker_script() {
+    let dir = site_dir(
+        "vhosts-worker",
+        &[
+            (
+                "a/worker.php",
+                "<?php $n = 0; while (hyperphp_handle_request(function () use (&$n) {\n\
+                 echo ++$n, ' ', basename($_SERVER['DOCUMENT_ROOT']), ' ', $_SERVER['SCRIPT_NAME']; }));",
+            ),
+            ("b/file.txt", "file of b"),
+            (
+                "hyperphp.yaml",
+                "root: a\npools: {app: {workers: 1, worker: a/worker.php}}\n\
+                 virtual_hosts: [{domains: b.test, root: b}]\n",
+            ),
+        ],
+    );
+    let config = dir.join("hyperphp.yaml");
+
+    for mode in modes() {
+        let server = Server::start_in("".as_ref(), mode, &["-n", "--config", config.to_str().unwrap()]);
+        assert_eq!(
+            get_host(&server, "a.test", "/x"),
+            (200, "1 a /worker.php".into()),
+            "{mode}"
+        );
+        assert_eq!(
+            get_host(&server, "b.test", "/x"),
+            (200, "2 b /worker.php".into()),
+            "{mode}"
+        );
+        assert_eq!(
+            get_host(&server, "b.test", "/file.txt"),
+            (200, "file of b".into()),
+            "{mode}"
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_wrong_configuration_stops_the_start() {
+    for (name, config, expected) in [
+        ("pools", "pools: {a: {}, b: {}}", "only one pool"),
+        ("pool", "php: {pool: a}", "the pool `a`"),
+        (
+            "root",
+            "virtual_hosts: [{domains: a.test}]",
+            "in the virtual host a.test: no document root",
+        ),
+        ("domains", "virtual_hosts: [{root: .}]", "needs `domains`"),
+        (
+            "twice",
+            "virtual_hosts: [{domains: a.test, root: .}, {domains: A.test, root: .}]",
+            "two virtual hosts have the domain",
+        ),
+        ("path", "root: .\nroutes: [{php: false}]", "either `exact` or `prefix`"),
+        ("header", "root: .\nheaders: {'a b': c}", "invalid header name"),
+    ] {
+        let dir = site_dir(&format!("wrong-{name}"), &[("hyperphp.yaml", config)]);
+        let output = Command::new(env!("CARGO_BIN_EXE_hyperphp"))
+            // The name alone: the paths are still relative to its directory.
+            .current_dir(&dir)
+            .args([
+                "-n",
+                "--listen",
+                "127.0.0.1:0",
+                "--workers",
+                "1",
+                "--config",
+                "hyperphp.yaml",
+            ])
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&output.stderr).into_owned() + &String::from_utf8_lossy(&output.stdout);
+        assert!(!output.status.success(), "{name}: {log}");
+        assert!(log.contains(expected), "{name}: {log}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 /// The value of `name` (with its labels) in the metrics of `port`.

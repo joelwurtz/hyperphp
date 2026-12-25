@@ -87,6 +87,22 @@ impl<R> PhpLayer<R> {
         }
     }
 
+    /// This layer with another resolver: the same pool, options, metrics and traces. For a server
+    /// with several sites, one layer for each.
+    pub fn with_resolver<T>(&self, resolver: T) -> PhpLayer<T> {
+        PhpLayer {
+            pool: self.pool.clone(),
+            resolver: Arc::new(resolver),
+            options: self.options,
+            #[cfg(feature = "metrics")]
+            metrics: self.metrics.clone(),
+            #[cfg(feature = "otel")]
+            tracing: self.tracing.clone(),
+            #[cfg(feature = "otel")]
+            meters: self.meters.clone(),
+        }
+    }
+
     /// Request bodies up to this size are read before they go to PHP, so that a slow client does
     /// not hold a worker. Larger bodies are streamed to PHP. Defaults to 1 MiB.
     pub fn body_buffer_size(mut self, size: usize) -> Self {

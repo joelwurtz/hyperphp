@@ -1,0 +1,35 @@
+# Worker mode: the script boots the application once per worker, then serves the requests in a loop
+# with hyperphp_handle_request(). Behind a load balancer, with metrics and traces.
+
+listen: [":8080"]
+trusted_proxies:
+  ips: [10.0.0.0/8] # the load balancer: it gives the address of the client
+
+root: /srv/app/public
+access_log: { output: stdout, format: json }
+
+pools:
+  app:
+    worker: /srv/app/public/index.php
+    workers: 4..32 # more while requests wait, fewer once some are idle
+    idle_timeout: 30s
+    max_requests: 10000 # against the memory leaks
+    max_memory: 256M
+    slowlog: { timeout: 2s }
+    queue: { size: 512, timeout: 10s }
+
+routes:
+  # The load balancer asks for it all the time.
+  - path: { exact: /health }
+    access_log: false
+
+metrics:
+  listen: 127.0.0.1:9100 # /metrics, /healthz and /ready
+
+telemetry: # to OTEL_EXPORTER_OTLP_ENDPOINT
+  trace:
+    sample: ["/health=0"]
+  logs: true
+
+log:
+  - { output: stderr, format: json, level: info }

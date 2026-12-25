@@ -187,7 +187,7 @@ while (hyperphp_handle_request($handler)) {
   to the document root, and must be inside one of `--sendfile-root` (the document root by
   default): 403 otherwise, 404 for a file that does not exist. `header: X-Accel-Redirect` uses the
   header of nginx instead.
-- Behind a trusted proxy (`--trusted-proxy 10.0.0.0/8`, or `http.trusted_proxies`),
+- Behind a trusted proxy (`--trusted-proxy 10.0.0.0/8`, or `trusted_proxies`),
   `REMOTE_ADDR` is the client the proxy gives in `Forwarded` or `X-Forwarded-For` (the first
   address that is not a trusted proxy), without `REMOTE_PORT`, and `HTTPS`, `REQUEST_SCHEME` and
   `SERVER_PORT` follow `X-Forwarded-Proto` or the `proto` of `Forwarded`. With
@@ -258,56 +258,127 @@ php.ini, `-n` loads none, and `-d` entries win over the php.ini.
 
 The server reads `--config FILE`, or the first `hyperphp.yaml`, `hyperphp.yml`, `hyperphp.json`
 or `hyperphp.toml` of `./`, `~/.config/hyperphp/` (`$XDG_CONFIG_HOME/hyperphp/`) and
-`/etc/hyperphp/`; `--no-config` reads none. The options win over the file, and the `-d` entries
-over its `php.define`.
+`/etc/hyperphp/`; `--no-config` reads none.
 
 - `${NAME}` is the environment variable `NAME`, `${NAME:-default}` gives a default when it is not
   set or empty, `$$` is a `$`. A variable that is not set, without a default, is an error.
 - A key the server does not know is logged, as a typo.
-- The paths are relative to the directory of the file, except `php.worker`, relative to the
-  document root as `--worker`.
+- The paths are relative to the directory of the file.
+
+The top of the file is the default site. A server with one site needs nothing else:
 
 ```yaml
-root: public                     # ROOT
-listen: [":8080", "tls://:8443", "unix:/run/hyperphp.sock"]
+listen: [":8080"]
+root: public
+pools:
+  app: { workers: 16, worker: public/index.php }
+```
 
-php:
-  mode: auto                     # --mode
-  ini: /usr/local/etc/php/php.ini # -c, or false for -n
-  define:                        # -d
-    memory_limit: 256M
-    opcache.enable: true
-  worker: index.php              # --worker
+[`examples/config/`](examples/config) has complete files to start from: [one application](examples/config/single-site.yaml),
+[worker mode](examples/config/worker.yaml) behind a load balancer,
+[several sites](examples/config/virtual-hosts.yaml), [HTTPS](examples/config/https.yaml) with Let's Encrypt, and
+[development](examples/config/development.yaml).
+
+### Virtual hosts and routes
+
+A virtual host serves some domains, a route some paths of a site. They have the same sections as
+the top of the file, and take from the level above what they do not set:
+
+```yaml
+root: /srv/app/public
+php: { fallback: index.php }
+http: { compress: true }
+access_log: { output: stdout }
+
+virtual_hosts:
+  - domains: [example.com, "*.example.com"]
+    routes:
+      - path: { exact: /health }
+        access_log: false
+      - path: { prefix: /build }
+        php: false               # only the static files
+        headers: { Cache-Control: "public, max-age=31536000, immutable" }
+
+  - domains: [docs.example.com]
+    root: /srv/docs
+    php: false
+```
+
+| Section | What it sets |
+| --- | --- |
+| `root` | The document root. A route keeps the whole path: with `root: /srv/a`, `/build/app.js` is `/srv/a/build/app.js`. |
+| `php` | `false` for the static files only, or `index`, `fallback` and `pool`. |
+| `http` | `compress`, `sendfile` and `body_buffer_size`. |
+| `headers` | Headers set on the responses, over the ones of PHP. A level adds its own to the ones above. |
+| `access_log` | Where the requests are logged, `false` for nowhere. A level that sets one replaces the one above. |
+
+- `php`, `access_log`, `http.compress` and `http.sendfile` are `false`, `true` or their options.
+  `true` below a `false` finds the options of the levels above.
+- The most specific wins, whatever the order of the file: a whole domain, then the longest
+  wildcard (`*.example.com` has the subdomains at any depth, not `example.com`), then the default
+  site; in a site, an exact path, then the longest prefix.
+- A prefix is made of whole segments: `/build` has `/build` and `/build/app.js`, not `/builder`.
+- A domain can be the one of a listener only: `tls://example.com:443`, `tcp://example.com`,
+  `example.com:8081`, or `:8081` for any domain.
+- The routes of the top of the file are the ones of the default site: the virtual hosts do not
+  have them.
+- With virtual hosts and no `root` at the top (nor `ROOT`), the other domains get a 404.
+- Without PHP, a directory serves its `index.html`, and a `.php` file is a 404, not its source.
+- In worker mode, the PHP requests of every site go to the worker script, with the
+  `DOCUMENT_ROOT` of their site.
+
+The options of the command line win over the top of the file, and the `-d` entries over the `ini` of
+the pool. What a virtual host or a route sets wins over the options.
+
+### Reference
+
+```yaml
+# The default site: also in a virtual host and in a route
+root: public                     # ROOT
+php:                             # or false
+  pool: app                      # the only one of `pools`
   index: index.php
   fallback: index.php
-
-workers:
-  count: 16                      # --workers, or "4..32" (or {min: 4, max: 32}) to scale
-  idle_timeout: 10s              # --worker-idle-timeout
-  max_requests: 1000
-  max_memory: 256M               # --max-memory
-  slowlog:
-    timeout: 2s                  # --slowlog
-    max_frames: 50
-
-queue:
-  size: 1024
-  timeout: 30s
-
 http:
-  threads: 8                     # --io-threads
-  body_buffer_size: 1M
-  header_read_timeout: 10s
   compress: true                 # --compress, or {brotli: 4, gzip: 6} for the levels
   sendfile:                      # --sendfile
     header: X-Sendfile           # or X-Accel-Redirect
     roots: [/var/private]        # --sendfile-root; the document root when empty
-  trusted_proxies:               # --trusted-proxy
-    ips: [10.0.0.0/8]            # the loopback and private networks when empty
-    forwarded: true              # the defaults
-    x_forwarded_for: true
-    x_forwarded_proto: true
-    x_forwarded_host: false
+  body_buffer_size: 1M
+headers: { X-Frame-Options: DENY }
+access_log: { output: stdout }   # --access-log, see Access log
+routes: []                       # also in a virtual host
+virtual_hosts: []
+
+# The server
+listen: [":8080", "tls://:8443", "unix:/run/hyperphp.sock"]
+mode: auto                       # --mode
+io_threads: 8
+header_read_timeout: 10s
+trusted_proxies:                 # --trusted-proxy
+  ips: [10.0.0.0/8]              # the loopback and private networks when empty
+  forwarded: true                # the defaults
+  x_forwarded_for: true
+  x_forwarded_proto: true
+  x_forwarded_host: false        # also the host that chooses the virtual host
+
+pools:                           # the PHP workers: one pool for now
+  app:
+    workers: 16                  # or "4..32" (or {min: 4, max: 32}) to scale
+    worker: public/index.php     # --worker
+    php_ini: /usr/local/etc/php/php.ini # -c, or false for -n
+    ini:                         # -d
+      memory_limit: 256M
+      opcache.enable: true
+    idle_timeout: 10s            # --worker-idle-timeout
+    max_requests: 1000
+    max_memory: 256M             # --max-memory
+    slowlog:
+      timeout: 2s                # --slowlog
+      max_frames: 50
+    queue:
+      size: 1024                 # --queue-size
+      timeout: 30s               # --queue-timeout
 
 metrics:
   listen: 127.0.0.1:9100         # --metrics-listen: /metrics, /healthz, /ready
@@ -520,10 +591,11 @@ WARN hyperphp::slowlog: GET /report?id=4 still running after 2s:
   the other logs (`hyperphp::slowlog=off`).
 
 ```yaml
-workers:
-  slowlog:
-    timeout: 2s                  # --slowlog
-    max_frames: 50               # --slowlog-max-frames
+pools:
+  app:
+    slowlog:
+      timeout: 2s                # --slowlog
+      max_frames: 50             # --slowlog-max-frames
 ```
 
 ## Profiles

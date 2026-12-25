@@ -1,7 +1,7 @@
 //! The HTTP server. An accept thread takes the connections and hands them in turn to the HTTP
-//! threads. Each HTTP thread runs a single threaded runtime that serves its connections with the
-//! [`App`] service: the PHP layer, which hands the PHP requests to the PHP workers, then the static
-//! files.
+//! threads. Each HTTP thread runs a single threaded runtime that serves its connections, each request
+//! with the [`App`] service of its site: the PHP layer, which hands the PHP requests to the PHP
+//! workers, then the static files.
 
 mod conn;
 
@@ -24,7 +24,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::listener::{Listener, LocalInfo};
 
-/// What serves the requests.
+/// What serves the requests of a site.
 pub type App = hyperphp_tower::PhpService<crate::files::StaticFiles, crate::resolve::Routes>;
 
 /// What a connection knows about itself, in the extensions of its requests.
@@ -80,12 +80,7 @@ pub struct Server {
 
 impl Server {
     /// Starts serving `listeners` until `shutdown` is cancelled.
-    pub fn start(
-        listeners: &[Listener],
-        options: ServerOptions,
-        app: App,
-        shutdown: CancellationToken,
-    ) -> io::Result<Self> {
+    pub fn start(listeners: &[Listener], options: ServerOptions, shutdown: CancellationToken) -> io::Result<Self> {
         let mut threads = Vec::with_capacity(options.io_threads + 1);
         let mut workers = Vec::with_capacity(options.io_threads);
         let options = Arc::new(options);
@@ -94,7 +89,6 @@ impl Server {
             let (sender, receiver) = mpsc::unbounded_channel();
             workers.push(sender);
 
-            let app = app.clone();
             let options = options.clone();
             let shutdown = shutdown.clone();
 
@@ -107,7 +101,7 @@ impl Server {
 
                 local.block_on(&runtime, async {
                     (options.on_thread_start)();
-                    serve(receiver, app, options, shutdown).await;
+                    serve(receiver, options, shutdown).await;
                 });
             })?);
         }
@@ -212,7 +206,6 @@ fn accept(
 
 async fn serve(
     mut accepted: mpsc::UnboundedReceiver<Accepted>,
-    app: App,
     options: Arc<ServerOptions>,
     shutdown: CancellationToken,
 ) {
@@ -261,14 +254,7 @@ async fn serve(
             }
         };
 
-        let connection = conn_task(
-            io,
-            info,
-            app.clone(),
-            options.clone(),
-            builder.clone(),
-            shutdown.clone(),
-        );
+        let connection = conn_task(io, info, options.clone(), builder.clone(), shutdown.clone());
         tracker.spawn_local(connection);
     }
 
@@ -284,7 +270,6 @@ enum Io {
 async fn conn_task(
     io: Io,
     info: ConnInfo,
-    app: App,
     options: Arc<ServerOptions>,
     builder: Rc<conn::Builder>,
     shutdown: CancellationToken,
@@ -308,9 +293,9 @@ async fn conn_task(
             if io.get_ref().1.alpn_protocol() == Some(crate::tls::ACME_TLS_ALPN) {
                 return;
             }
-            conn::serve(io, info, app, options, builder, shutdown, shutdown_timeout).await;
+            conn::serve(io, info, options, builder, shutdown, shutdown_timeout).await;
         }
-        Io::Tcp(io) => conn::serve(io, info, app, options, builder, shutdown, shutdown_timeout).await,
-        Io::Unix(io) => conn::serve(io, info, app, options, builder, shutdown, shutdown_timeout).await,
+        Io::Tcp(io) => conn::serve(io, info, options, builder, shutdown, shutdown_timeout).await,
+        Io::Unix(io) => conn::serve(io, info, options, builder, shutdown, shutdown_timeout).await,
     }
 }

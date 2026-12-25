@@ -11,7 +11,8 @@ use crate::server::ConnInfo;
 
 /// The PHP script of a request: the one of its path, or the worker script.
 pub struct Routes {
-    resolver: Resolver,
+    /// `None`: PHP serves nothing.
+    resolver: Option<Resolver>,
     root: PathBuf,
     /// The worker script, filename and URL path, in worker mode: every request that is not a
     /// static file goes to it.
@@ -22,16 +23,25 @@ impl Routes {
     /// `root` must be canonical.
     pub fn new(root: PathBuf, index: String, fallback: Option<String>, worker: Option<(PathBuf, String)>) -> Self {
         Self {
-            resolver: Resolver::new(root.clone(), index, fallback),
+            resolver: Some(Resolver::new(root.clone(), index, fallback)),
             root,
             worker,
+        }
+    }
+
+    /// No PHP: every request goes to the static files.
+    pub fn static_files(root: PathBuf) -> Self {
+        Self {
+            resolver: None,
+            root,
+            worker: None,
         }
     }
 }
 
 impl ResolveScript for Routes {
     fn resolve(&self, request: &Parts) -> Option<PhpScript> {
-        let target = self.resolver.resolve(request.uri.path());
+        let target = self.resolver.as_ref()?.resolve(request.uri.path());
 
         let script = match (target, &self.worker) {
             (Target::Php(_) | Target::NotFound, Some((filename, name))) => Script {

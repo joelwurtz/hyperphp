@@ -1159,6 +1159,7 @@ dependencies = [
  "hyper-util",
  "hyperphp-sapi",
  "hyperphp-tower",
+ "idna",
  "libc",
  "md5",
  "mime",

@@ -1,0 +1,20 @@
+# Development: copy it as hyperphp.yaml at the root of a project, and run `hyperphp` there. The
+# paths are relative to this file.
+
+# HTTPS has a certificate for localhost the server signs itself.
+listen: ["127.0.0.1:${PORT:-8080}", "tls://127.0.0.1:8443"]
+
+root: public
+access_log: { output: stdout }
+
+pools:
+  app:
+    workers: 4
+    # worker: public/index.php # worker mode: `watch` loads the code again
+    ini:
+      display_errors: true
+      error_reporting: -1
+      opcache.revalidate_freq: 0
+
+watch: [src, config, templates]
+debug: ${HYPERPHP_DEBUG:-false}

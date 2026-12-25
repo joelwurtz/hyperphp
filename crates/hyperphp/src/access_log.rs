@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 const QUEUE_SIZE: usize = 64 * 1024;
 
 /// The `access_log` section.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AccessLogConfig {
     pub output: Output,

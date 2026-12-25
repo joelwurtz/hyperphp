@@ -1,0 +1,29 @@
+# One application behind a front controller, as Symfony or Laravel: every path that is not a file of
+# `root` goes to index.php.
+#
+#   hyperphp --config single-site.yaml
+
+listen: [":${PORT:-8080}"]
+
+root: /srv/app/public
+php: { fallback: index.php }
+http: { compress: true }
+access_log: { output: stdout }
+
+pools:
+  app:
+    workers: 16
+    ini:
+      memory_limit: 256M
+      opcache.validate_timestamps: false # reload with SIGHUP after a deployment
+
+routes:
+  # The built assets have a hash in their name: they never change.
+  - path: { prefix: /build }
+    php: false
+    headers: { Cache-Control: "public, max-age=31536000, immutable" }
+
+  # What the users send is never run, and the browser does not guess its type.
+  - path: { prefix: /uploads }
+    php: false
+    headers: { X-Content-Type-Options: nosniff }

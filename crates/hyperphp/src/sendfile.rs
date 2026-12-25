@@ -8,13 +8,10 @@ use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, Status
 use http_body_util::{BodyExt, Empty};
 use hyperphp_tower::ResponseBody;
 use percent_encoding::percent_decode_str;
-use serde::Deserialize;
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
 
-/// The `http.sendfile` section.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Debug, Clone)]
 pub struct SendfileConfig {
     /// The header of the responses with a file: `X-Sendfile` or `X-Accel-Redirect`. PHP gets it in
     /// `X-Sendfile-Type` (`$_SERVER['HTTP_X_SENDFILE_TYPE']`), as Symfony and Laravel read it.
@@ -103,7 +100,7 @@ impl Sendfile {
         };
         let path = match self.resolve(&value) {
             Ok(path) => path,
-            Err(status) => return status_response(status),
+            Err(status) => return crate::files::status(status),
         };
 
         let mut file = Request::new(Empty::<bytes::Bytes>::new());
@@ -171,10 +168,4 @@ impl Sendfile {
         }
         Ok(canonical)
     }
-}
-
-fn status_response(status: StatusCode) -> Response<ResponseBody> {
-    let mut response = Response::new(Empty::new().map_err(|never| match never {}).boxed_unsync());
-    *response.status_mut() = status;
-    response
 }

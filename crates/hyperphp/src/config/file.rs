@@ -11,9 +11,10 @@ use serde::Deserialize;
 use super::{
     Mode,
     log::LogOutput,
+    site::{HttpOptions, PhpOptions, Route, Toggle, VirtualHost, Whole},
     units::{self, ByteSize, OneOrMany},
 };
-use crate::listener::ListenAddr;
+use crate::{access_log::AccessLogConfig, listener::ListenAddr};
 
 /// The names the server looks for, in `./`, `~/.config/hyperphp/` then `/etc/hyperphp/`.
 const FILE_NAMES: &[&str] = &["hyperphp.yaml", "hyperphp.yml", "hyperphp.json", "hyperphp.toml"];
@@ -21,15 +22,25 @@ const FILE_NAMES: &[&str] = &["hyperphp.yaml", "hyperphp.yml", "hyperphp.json", 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct FileConfig {
+    // The default site: what the virtual hosts take when they do not set it.
     pub root: Option<PathBuf>,
+    pub php: Toggle<PhpOptions>,
+    pub http: HttpOptions,
+    pub headers: BTreeMap<String, String>,
+    pub access_log: Toggle<Whole<AccessLogConfig>>,
+    pub routes: Vec<Route>,
+    pub virtual_hosts: Vec<VirtualHost>,
+
+    // The server.
     #[serde(deserialize_with = "listen")]
     pub listen: Option<Vec<ListenAddr>>,
-    pub php: Php,
-    pub workers: Workers,
-    pub queue: Queue,
-    pub http: Http,
+    pub mode: Option<Mode>,
+    pub pools: BTreeMap<String, Pool>,
+    pub io_threads: Option<usize>,
+    #[serde(deserialize_with = "units::duration")]
+    pub header_read_timeout: Option<Duration>,
+    pub trusted_proxies: Option<crate::proxy::TrustedProxiesConfig>,
     pub metrics: Option<Metrics>,
-    pub access_log: Option<crate::access_log::AccessLogConfig>,
     pub telemetry: Telemetry,
     pub log: Vec<LogOutput>,
     pub watch: Option<Watch>,
@@ -37,14 +48,6 @@ pub struct FileConfig {
     #[serde(deserialize_with = "units::duration")]
     pub shutdown_timeout: Option<Duration>,
     pub debug: Option<bool>,
-}
-
-/// `compress: true`, or with the levels: `compress: {brotli: 4, gzip: 6}`.
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-pub enum Compress {
-    Enabled(bool),
-    Levels(crate::compress::Levels),
 }
 
 /// `watch: [src, config]`, or with what to ignore.
@@ -67,17 +70,23 @@ impl Watch {
     }
 }
 
+/// The PHP workers: what they are before they know the request they serve.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
-pub struct Php {
-    pub mode: Option<Mode>,
-    /// A php.ini, or `false` for none.
-    pub ini: Option<PhpIni>,
-    /// INI entries, as `-d`.
-    pub define: BTreeMap<String, Scalar>,
+pub struct Pool {
+    pub workers: Option<units::WorkerCount>,
+    /// The worker script, in worker mode.
     pub worker: Option<PathBuf>,
-    pub index: Option<String>,
-    pub fallback: Option<String>,
+    /// A php.ini, or `false` for none.
+    pub php_ini: Option<PhpIni>,
+    /// INI entries, as `-d`.
+    pub ini: BTreeMap<String, Scalar>,
+    #[serde(deserialize_with = "units::duration")]
+    pub idle_timeout: Option<Duration>,
+    pub max_requests: Option<u64>,
+    pub max_memory: Option<ByteSize>,
+    pub slowlog: Option<Slowlog>,
+    pub queue: Queue,
 }
 
 #[derive(Debug, Deserialize)]
@@ -110,17 +119,6 @@ impl Scalar {
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct Workers {
-    pub count: Option<units::WorkerCount>,
-    #[serde(deserialize_with = "units::duration")]
-    pub idle_timeout: Option<Duration>,
-    pub max_requests: Option<u64>,
-    pub max_memory: Option<ByteSize>,
-    pub slowlog: Option<Slowlog>,
-}
-
-#[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Slowlog {
     #[serde(deserialize_with = "units::duration")]
@@ -134,18 +132,6 @@ pub struct Queue {
     pub size: Option<usize>,
     #[serde(deserialize_with = "units::duration")]
     pub timeout: Option<Duration>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct Http {
-    pub threads: Option<usize>,
-    pub body_buffer_size: Option<ByteSize>,
-    #[serde(deserialize_with = "units::duration")]
-    pub header_read_timeout: Option<Duration>,
-    pub trusted_proxies: Option<crate::proxy::TrustedProxiesConfig>,
-    pub compress: Option<Compress>,
-    pub sendfile: Option<crate::sendfile::SendfileConfig>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -320,15 +306,15 @@ mod tests {
         let files = [
             (
                 "hyperphp.yaml",
-                "listen: ':8081'\nphp:\n  define:\n    memory_limit: 256M\n    display_errors: false\nworkers:\n  count: 4\nqueue:\n  timeout: 5s\nunknown: 1\n",
+                "listen: ':8081'\npools:\n  app:\n    workers: 4\n    ini:\n      memory_limit: 256M\n      display_errors: false\n    queue:\n      timeout: 5s\nvirtual_hosts:\n  - domains: a.test\n    php: false\n    unknown: 1\nunknown: 1\n",
             ),
             (
                 "hyperphp.json",
-                r#"{"listen": [":8081"], "php": {"define": {"memory_limit": "256M", "display_errors": false}}, "workers": {"count": 4}, "queue": {"timeout": "5s"}, "unknown": 1}"#,
+                r#"{"listen": [":8081"], "pools": {"app": {"workers": 4, "ini": {"memory_limit": "256M", "display_errors": false}, "queue": {"timeout": "5s"}}}, "virtual_hosts": [{"domains": ["a.test"], "php": false, "unknown": 1}], "unknown": 1}"#,
             ),
             (
                 "hyperphp.toml",
-                "listen = ':8081'\nunknown = 1\n[php.define]\nmemory_limit = '256M'\ndisplay_errors = false\n[workers]\ncount = 4\n[queue]\ntimeout = 5\n",
+                "listen = ':8081'\nunknown = 1\n[pools.app]\nworkers = 4\n[pools.app.ini]\nmemory_limit = '256M'\ndisplay_errors = false\n[pools.app.queue]\ntimeout = 5\n[[virtual_hosts]]\ndomains = 'a.test'\nphp = false\nunknown = 1\n",
             ),
         ];
 
@@ -341,11 +327,15 @@ mod tests {
                 matches!(config.listen.as_deref(), Some([ListenAddr::Tcp(a)]) if a.port() == 8081),
                 "{name}"
             );
-            assert_eq!(config.workers.count, Some(units::WorkerCount::Fixed(4)), "{name}");
-            assert_eq!(config.queue.timeout, Some(Duration::from_secs(5)), "{name}");
-            assert_eq!(config.php.define["memory_limit"].to_ini(), "256M", "{name}");
-            assert_eq!(config.php.define["display_errors"].to_ini(), "0", "{name}");
-            assert_eq!(ignored, ["unknown"], "{name}");
+            let pool = &config.pools["app"];
+            assert_eq!(pool.workers, Some(units::WorkerCount::Fixed(4)), "{name}");
+            assert_eq!(pool.queue.timeout, Some(Duration::from_secs(5)), "{name}");
+            assert_eq!(pool.ini["memory_limit"].to_ini(), "256M", "{name}");
+            assert_eq!(pool.ini["display_errors"].to_ini(), "0", "{name}");
+            assert_eq!(config.virtual_hosts[0].php.enabled, Some(false), "{name}");
+            let mut ignored = ignored;
+            ignored.sort();
+            assert_eq!(ignored, ["unknown", "virtual_hosts.0.unknown"], "{name}");
         }
 
         std::fs::remove_dir_all(dir).unwrap();
