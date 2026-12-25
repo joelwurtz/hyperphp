@@ -3,8 +3,8 @@
 //! which answers with the certificate of the challenge. No other port, no file of the document
 //! root.
 //!
-//! A thread of its own gets the certificate, keeps it in `storage`, and renews it 30 days before
-//! it ends. The server serves the one of the storage at once when it has one.
+//! A thread of its own gets the certificates, keeps them in `storage`, and renews each 30 days before
+//! it ends. The server serves the ones of the storage at once when it has them.
 
 use std::{
     path::PathBuf,
@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::Certificates;
+use crate::config::site::AcmeOptions;
 
 pub const LETS_ENCRYPT: &str = "https://acme-v02.api.letsencrypt.org/directory";
 
@@ -30,33 +31,32 @@ pub const LETS_ENCRYPT: &str = "https://acme-v02.api.letsencrypt.org/directory";
 const RENEW_BEFORE: Duration = Duration::from_secs(30 * 24 * 3600);
 /// How often the thread checks the certificate.
 const CHECK_EVERY: Duration = Duration::from_secs(12 * 3600);
+const FIRST_RETRY: Duration = Duration::from_secs(30);
 
-/// The `tls.certificate.acme` section.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// A certificate to get.
+#[derive(Debug, Clone)]
 pub struct AcmeConfig {
-    /// The names of the certificate: no wildcard, TLS-ALPN-01 cannot prove them.
+    /// The names of the certificate.
     pub domains: Vec<String>,
-    /// `mailto:` addresses the authority writes to about the certificates.
-    #[serde(default)]
     pub contacts: Vec<String>,
-    /// Let's Encrypt by default.
-    #[serde(default = "lets_encrypt")]
     pub directory_url: String,
-    /// Where the account and the certificates stay between two starts.
-    #[serde(default = "default_storage")]
     pub storage: PathBuf,
-    /// The certificate of the authority, in PEM, when the system does not trust it (a test
-    /// authority, as Pebble).
     pub ca: Option<PathBuf>,
 }
 
-fn lets_encrypt() -> String {
-    LETS_ENCRYPT.into()
-}
-
-fn default_storage() -> PathBuf {
-    PathBuf::from("/var/lib/hyperphp/acme")
+impl AcmeConfig {
+    pub fn new(domains: Vec<String>, options: &AcmeOptions) -> Self {
+        Self {
+            domains,
+            contacts: options.contacts.clone().unwrap_or_default(),
+            directory_url: options.directory_url.clone().unwrap_or_else(|| LETS_ENCRYPT.into()),
+            storage: options
+                .storage
+                .clone()
+                .unwrap_or_else(|| "/var/lib/hyperphp/acme".into()),
+            ca: options.ca.clone(),
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -83,47 +83,87 @@ impl From<&str> for AcmeError {
     }
 }
 
-/// Serves the stored certificate, if any, and starts the thread that gets and renews it.
-pub fn start(config: AcmeConfig, certificates: Arc<Certificates>) -> Result<(), String> {
-    std::fs::create_dir_all(&config.storage)
-        .map_err(|err| format!("cannot create the ACME storage {}: {err}", config.storage.display()))?;
-    let manager = Manager { config, certificates };
-    let mut expires = manager.load_stored();
+/// Serves the stored certificates, if any, and starts the thread that gets and renews them, one
+/// after the other: they share an account.
+pub fn start(configs: Vec<AcmeConfig>, certificates: &Arc<Certificates>) -> Result<(), String> {
+    let mut pending = Vec::with_capacity(configs.len());
+    for config in configs {
+        std::fs::create_dir_all(&config.storage)
+            .map_err(|err| format!("cannot create the ACME storage {}: {err}", config.storage.display()))?;
+        let manager = Manager {
+            config,
+            certificates: certificates.clone(),
+        };
+        let due = manager.load_stored().map_or(0, renew_at);
+        pending.push(Pending {
+            manager,
+            due,
+            retry: FIRST_RETRY,
+        });
+    }
 
     std::thread::Builder::new()
         .name("acme".into())
         .spawn(move || {
-            let mut retry = Duration::from_secs(30);
             loop {
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs() as i64;
-                let renew_at = expires.map_or(0, |expires| expires - RENEW_BEFORE.as_secs() as i64);
-                if now < renew_at {
-                    let wait = Duration::from_secs((renew_at - now) as u64).min(CHECK_EVERY);
-                    std::thread::sleep(wait);
-                    continue;
-                }
-                match manager.obtain() {
-                    Ok(not_after) => {
-                        expires = Some(not_after);
-                        retry = Duration::from_secs(30);
-                    }
-                    Err(err) => {
-                        tracing::error!(
-                            "cannot get the certificate of {} from {}: {err}, trying again in {retry:?}",
-                            manager.config.domains.join(", "),
-                            manager.config.directory_url
-                        );
-                        std::thread::sleep(retry);
-                        retry = (retry * 2).min(Duration::from_secs(3600));
+                for certificate in &mut pending {
+                    if certificate.due <= now() {
+                        certificate.obtain();
                     }
                 }
+                let next = pending
+                    .iter()
+                    .map(|certificate| certificate.due)
+                    .min()
+                    .unwrap_or(i64::MAX);
+                let wait = Duration::from_secs(next.saturating_sub(now()).max(0) as u64);
+                std::thread::sleep(wait.min(CHECK_EVERY));
             }
         })
         .map_err(|err| format!("cannot start ACME: {err}"))?;
     Ok(())
+}
+
+/// Seconds since the epoch.
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+fn renew_at(not_after: i64) -> i64 {
+    not_after - RENEW_BEFORE.as_secs() as i64
+}
+
+/// A certificate, and when to get it again.
+struct Pending {
+    manager: Manager,
+    /// In seconds since the epoch.
+    due: i64,
+    /// The wait after the next failure.
+    retry: Duration,
+}
+
+impl Pending {
+    fn obtain(&mut self) {
+        match self.manager.obtain() {
+            Ok(not_after) => {
+                self.due = renew_at(not_after);
+                self.retry = FIRST_RETRY;
+            }
+            Err(err) => {
+                tracing::error!(
+                    "cannot get the certificate of {} from {}: {err}, trying again in {:?}",
+                    self.manager.config.domains.join(", "),
+                    self.manager.config.directory_url,
+                    self.retry
+                );
+                self.due = now() + self.retry.as_secs() as i64;
+                self.retry = (self.retry * 2).min(Duration::from_secs(3600));
+            }
+        }
+    }
 }
 
 struct Manager {
@@ -142,7 +182,17 @@ impl Manager {
 
     /// The certificate files are named after the domains.
     fn name(&self) -> String {
-        self.config.domains.join(",").replace(['/', '*'], "_")
+        let domains = self.config.domains.join(",");
+        if domains.len() <= 200 {
+            return domains;
+        }
+        // Longer than a file name can be.
+        let hash = digest(&SHA256, domains.as_bytes());
+        format!(
+            "{},{}",
+            self.config.domains[0],
+            BASE64_URL_SAFE_NO_PAD.encode(&hash.as_ref()[..12])
+        )
     }
 
     /// Serves the certificate of the storage, and returns when it ends.

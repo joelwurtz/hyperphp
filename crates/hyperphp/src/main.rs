@@ -135,7 +135,7 @@ fn main() -> ExitCode {
         .iter()
         .any(|addr| matches!(addr, listener::ListenAddr::Tls(_)))
     {
-        true => match tls::Tls::new(&config.tls_config) {
+        true => match tls::Tls::new(&config) {
             Ok(tls) => Some(tls),
             Err(err) => {
                 tracing::error!("{err}");
@@ -274,8 +274,9 @@ fn main() -> ExitCode {
         }
     };
 
-    if let (Some(tls), Some(acme)) = (&tls, &config.tls_config.certificate.acme)
-        && let Err(err) = tls::acme::start(acme.clone(), tls.certificates.clone())
+    if let Some(tls) = &tls
+        && !tls.acme.is_empty()
+        && let Err(err) = tls::acme::start(tls.acme.clone(), &tls.certificates)
     {
         tracing::error!("{err}");
     }

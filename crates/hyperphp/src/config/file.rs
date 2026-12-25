@@ -11,7 +11,7 @@ use serde::Deserialize;
 use super::{
     Mode,
     log::LogOutput,
-    site::{HttpOptions, PhpOptions, Route, Toggle, VirtualHost, Whole},
+    site::{CertificateOptions, HttpOptions, PhpOptions, Route, Toggle, VirtualHost, Whole},
     units::{self, ByteSize, OneOrMany},
 };
 use crate::{access_log::AccessLogConfig, listener::ListenAddr};
@@ -28,6 +28,7 @@ pub struct FileConfig {
     pub http: HttpOptions,
     pub headers: BTreeMap<String, String>,
     pub access_log: Toggle<Whole<AccessLogConfig>>,
+    pub certificate: CertificateOptions,
     pub routes: Vec<Route>,
     pub virtual_hosts: Vec<VirtualHost>,
 
@@ -44,7 +45,6 @@ pub struct FileConfig {
     pub telemetry: Telemetry,
     pub log: Vec<LogOutput>,
     pub watch: Option<Watch>,
-    pub tls: Option<crate::tls::TlsConfig>,
     #[serde(deserialize_with = "units::duration")]
     pub shutdown_timeout: Option<Duration>,
     pub debug: Option<bool>,

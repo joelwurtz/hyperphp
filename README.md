@@ -202,31 +202,47 @@ while (hyperphp_handle_request($handler)) {
 aws-lc-rs, the post-quantum key exchange (X25519MLKEM768) first, then HTTP/2 or HTTP/1.1 as ALPN
 chooses. PHP gets `HTTPS=on`. The certificate comes from:
 
-- files: `--tls-cert cert.pem --tls-key key.pem`, or `tls.certificate.file`, one entry per
+- files: `--tls-cert cert.pem --tls-key key.pem`, or `certificate.file`, one entry per
   certificate. Each one serves the names of its certificate (SNI, `*.domain` too), the first one
   the clients that give no name or another one;
-- an ACME authority, Let's Encrypt by default (`tls.certificate.acme`), for its `domains`, with the
-  TLS-ALPN-01 challenge: the authority connects to port 443 of each name, and the `tls://` listener
-  answers with the certificate of the challenge. No other port, no file in the document root. The
-  server keeps the account and the certificate in `storage` (a file per certificate, readable by
-  its owner only), serves the stored one at once when it starts, and renews it 30 days before it
-  ends. The files win over it for the names they have;
+- an ACME authority, Let's Encrypt by default (`certificate.acme`), for the domains of the virtual
+  hosts, one certificate each, with the TLS-ALPN-01 challenge: the authority connects to port 443 of
+  each name, and the `tls://` listener answers with the certificate of the challenge. No other port,
+  no file in the document root. The server keeps the account and the certificates in `storage` (the
+  keys readable by their owner only), serves the stored ones at once when it starts, and renews each
+  30 days before it ends. The files win over it for the names they have;
 - without either, a certificate for `localhost` the server signs itself, for development (logged).
 
 ```yaml
 listen: [":80", "tls://:443"]
-tls:
-  certificate:
-    file:                        # --tls-cert, --tls-key
-      - key: /etc/ssl/private/example.key
-        certificates: [/etc/ssl/example.crt]   # the certificate, then its chain
-    acme:
-      domains: [example.com, www.example.com]  # no wildcard: TLS-ALPN-01 cannot prove them
-      contacts: ["mailto:admin@example.com"]
-      directory_url: https://acme-v02.api.letsencrypt.org/directory  # the default
-      storage: /var/lib/hyperphp/acme          # the default
-      # ca: pebble.pem                         # an authority the system does not trust
+
+certificate:
+  file:                          # --tls-cert, --tls-key
+    - key: /etc/ssl/private/example.key
+      certificates: [/etc/ssl/example.crt]   # the certificate, then its chain
+  acme:                          # or true, without contacts
+    contacts: ["mailto:admin@example.com"]
+    directory_url: https://acme-v02.api.letsencrypt.org/directory  # the default
+    storage: /var/lib/hyperphp/acme          # the default
+    # ca: pebble.pem             # an authority the system does not trust
+
+virtual_hosts:
+  - domains: [example.com, www.example.com]  # a certificate for both
+
+  - domains: ["*.example.org"]
+    certificate:
+      acme: { domains: [a.example.org, b.example.org] }
+
+  - domains: [internal.example.com]
+    certificate: { acme: false }
 ```
+
+- A virtual host takes the `acme` section of the top of the file, and changes what it sets. The
+  domains that no `tls://` listener serves, as `tcp://example.com`, get no certificate.
+- ACME proves whole public domains only. For a wildcard, give its certificate in a file, or the
+  names it needs in `acme.domains`, which replaces the domains of the virtual host. The server logs
+  the domains it has no certificate for when it starts.
+- Without virtual hosts, `acme.domains` at the top of the file gives the names.
 
 ## Options
 
@@ -311,6 +327,7 @@ virtual_hosts:
 | `http` | `compress`, `sendfile` and `body_buffer_size`. |
 | `headers` | Headers set on the responses, over the ones of PHP. A level adds its own to the ones above. |
 | `access_log` | Where the requests are logged, `false` for nowhere. A level that sets one replaces the one above. |
+| `certificate` | The certificates, not in a route: see [HTTPS](#https). |
 
 - `php`, `access_log`, `http.compress` and `http.sendfile` are `false`, `true` or their options.
   `true` below a `false` finds the options of the levels above.
@@ -347,6 +364,8 @@ http:
   body_buffer_size: 1M
 headers: { X-Frame-Options: DENY }
 access_log: { output: stdout }   # --access-log, see Access log
+certificate:                     # also in a virtual host, see HTTPS
+  acme: { contacts: ["mailto:admin@example.com"] }
 routes: []                       # also in a virtual host
 virtual_hosts: []
 
@@ -400,10 +419,6 @@ log:                             # stderr in text by default
   - output: file
     path: /var/log/hyperphp.log
     level: warn
-
-tls:                             # see HTTPS
-  certificate:
-    acme: { domains: [example.com], contacts: ["mailto:admin@example.com"] }
 
 watch: [src, config]             # --watch
 shutdown_timeout: 30s

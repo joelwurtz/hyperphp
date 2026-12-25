@@ -3,7 +3,11 @@
 
 pub mod acme;
 
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::Arc,
+};
 
 use parking_lot::RwLock;
 use rustls::{
@@ -15,32 +19,23 @@ use rustls::{
 };
 use serde::Deserialize;
 
+use crate::{
+    config::{Config, site::Site, units::OneOrMany},
+    listener::ListenAddr,
+    router::{ListenerMatch, Name, parse_domain},
+};
+
 /// The ALPN protocol of the TLS-ALPN-01 challenge of ACME (RFC 8737).
 pub const ACME_TLS_ALPN: &[u8] = b"acme-tls/1";
 
-/// The `tls` section.
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct TlsConfig {
-    pub certificate: CertificateConfig,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct CertificateConfig {
-    /// Certificates in files, one per entry: each serves the names it has.
-    pub file: Option<crate::config::units::OneOrMany<FileCertificate>>,
-    /// Certificates from an ACME authority, for the names of `domains`.
-    pub acme: Option<acme::AcmeConfig>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
+/// An entry of `certificate.file`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileCertificate {
     /// The private key, in PEM.
     pub key: PathBuf,
     /// The certificate then its chain, in PEM: in one file or several.
-    pub certificates: crate::config::units::OneOrMany<PathBuf>,
+    pub certificates: OneOrMany<PathBuf>,
 }
 
 /// The certificates of the server, by name, for the TLS handshakes.
@@ -109,31 +104,48 @@ impl ResolvesServerCert for Certificates {
 pub struct Tls {
     pub config: Arc<ServerConfig>,
     pub certificates: Arc<Certificates>,
+    /// The certificates to get from an authority.
+    pub acme: Vec<acme::AcmeConfig>,
 }
 
 impl Tls {
     /// Loads the certificates of `config`. Without any, nor ACME, a certificate for `localhost` the
     /// server signs itself.
-    pub fn new(config: &TlsConfig) -> Result<Self, String> {
+    pub fn new(config: &Config) -> Result<Self, String> {
         let certificates = Arc::new(Certificates::default());
+        let sites = || std::iter::once(&config.site).chain(&config.virtual_hosts);
 
-        for file in config
-            .certificate
-            .file
-            .clone()
-            .map(|f| f.into_vec())
-            .unwrap_or_default()
+        // Every file before ACME, which only gets what they do not have.
+        let mut loaded = Vec::new();
+        for file in sites()
+            .filter_map(|site| site.certificate.file.clone())
+            .flat_map(OneOrMany::into_vec)
         {
+            if loaded.contains(&file) {
+                continue;
+            }
             let (names, key) = load(&file)?;
             tracing::info!("TLS certificate for {}", names.join(", "));
             certificates.add(&names, key, true);
+            loaded.push(file);
         }
 
-        let acme = config.certificate.acme.is_some();
-        if config.certificate.file.is_none() && !acme {
+        let ports = config.listen.iter().filter_map(|address| match address {
+            ListenAddr::Tls(address) => Some(address.port()),
+            _ => None,
+        });
+        let (acme, missing) = acme_certificates(sites(), &ports.collect::<Vec<_>>(), &certificates)?;
+
+        let acme_wanted = config.site.certificate.acme.enabled == Some(true);
+        if loaded.is_empty() && acme.is_empty() && acme_wanted && config.virtual_hosts.is_empty() {
+            return Err("ACME has no domain to get a certificate for: set `certificate.acme.domains`".into());
+        }
+        if loaded.is_empty() && acme.is_empty() {
             tracing::warn!("no TLS certificate configured: serving one signed by the server for localhost");
             let names = vec!["localhost".to_owned(), "127.0.0.1".to_owned(), "::1".to_owned()];
             certificates.add(&names, self_signed(&names)?, true);
+        } else if !missing.is_empty() {
+            tracing::warn!("no TLS certificate for {}", missing.join(", "));
         }
 
         // The hybrid post-quantum key exchange first (X25519MLKEM768), as the exporters.
@@ -144,15 +156,82 @@ impl Tls {
             .with_no_client_auth()
             .with_cert_resolver(certificates.clone());
         server.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-        if acme {
+        if !acme.is_empty() {
             server.alpn_protocols.push(ACME_TLS_ALPN.to_vec());
         }
 
         Ok(Self {
             config: Arc::new(server),
             certificates,
+            acme,
         })
     }
+}
+
+/// The certificates the sites get from ACME, one per site, and the domains the TLS listeners, on
+/// `ports`, serve without a certificate. `certificates` has the ones of the files.
+fn acme_certificates<'a>(
+    sites: impl Iterator<Item = &'a Site>,
+    ports: &[u16],
+    certificates: &Certificates,
+) -> Result<(Vec<acme::AcmeConfig>, Vec<String>), String> {
+    let mut ordered = Vec::new();
+    let mut missing = Vec::new();
+    // A domain two sites share, on other listeners, is in one certificate.
+    let mut seen = HashSet::new();
+
+    for site in sites {
+        let acme = &site.certificate.acme;
+        let enabled = acme.enabled == Some(true);
+        let mut names = Vec::new();
+
+        if let Some(domains) = acme.options.domains.as_ref().filter(|_| enabled) {
+            for domain in domains {
+                match parse_domain(domain)? {
+                    (Name::Exact(name), ListenerMatch { tls: None, port: None }) if provable(&name) => names.push(name),
+                    _ => {
+                        return Err(format!(
+                            "ACME cannot get a certificate for `{domain}`: only for a whole public domain, as \
+                             `www.example.com`, TLS-ALPN-01 cannot prove the others"
+                        ));
+                    }
+                }
+            }
+        }
+        for domain in &site.domains {
+            let (name, listener) = parse_domain(domain)?;
+            let served = listener.tls != Some(false) && listener.port.is_none_or(|port| ports.contains(&port));
+            if !served {
+                continue;
+            }
+            let deduced = enabled && acme.options.domains.is_none();
+            match name {
+                Name::Exact(name) if deduced && provable(&name) => names.push(name),
+                Name::Exact(name) => missing.push(name),
+                Name::Under(parent) => missing.push(format!("*.{parent}")),
+                Name::Any => {}
+            }
+        }
+
+        names.retain(|name| certificates.find(name).is_none() && seen.insert(name.clone()));
+        if !names.is_empty() {
+            ordered.push(acme::AcmeConfig::new(names, &acme.options));
+        }
+    }
+
+    missing.retain(|name| {
+        let below = |other: &String| name.strip_prefix('*').is_some_and(|parent| other.ends_with(parent));
+        // `acme.domains` has names of a wildcard: the ones the site needs.
+        certificates.find(name).is_none() && !seen.contains(name) && !seen.iter().any(below)
+    });
+    missing.sort();
+    missing.dedup();
+    Ok((ordered, missing))
+}
+
+/// A public authority can check `name`: neither an address nor a local name.
+fn provable(name: &str) -> bool {
+    name.contains('.') && !name.starts_with('[') && name.parse::<std::net::IpAddr>().is_err()
 }
 
 /// The names and the key of a certificate in files.
@@ -256,5 +335,45 @@ mod tests {
         assert!(Arc::ptr_eq(&certificates.find("www.c.test").unwrap(), &wildcard));
         assert!(certificates.find("c.test").is_none());
         assert!(Arc::ptr_eq(certificates.default.read().as_ref().unwrap(), &file));
+    }
+
+    fn site(yaml: &str) -> Site {
+        let host = serde_yaml::from_str(yaml).unwrap();
+        let parent = Site {
+            certificate: serde_yaml::from_str("acme: {contacts: ['mailto:a@a.test']}").unwrap(),
+            ..Site::default()
+        };
+        Site::virtual_host(host, &parent, &|path| path)
+    }
+
+    #[test]
+    fn acme_gets_the_domains_of_the_virtual_hosts() {
+        let certificates = Certificates::default();
+        let names = ["file.test".to_owned(), "*.files.test".to_owned()];
+        certificates.add(&names, self_signed(&names).unwrap(), true);
+
+        let sites = [
+            site("domains: [A.test, 'tls://www.a.test:443', 'tcp://plain.test', 'c.test:80', ':443', file.test]"),
+            site("domains: ['tls://a.test', 'x.files.test', '*.files.test']"),
+            site("domains: ['*.wild.test', localhost, '127.0.0.1']"),
+            site("domains: ['*.list.test']\ncertificate: {acme: {domains: [b.list.test]}}"),
+            site("domains: off.test\ncertificate: {acme: false}"),
+        ];
+        let (acme, missing) = acme_certificates(sites.iter(), &[443], &certificates).unwrap();
+
+        let domains = acme.iter().map(|acme| acme.domains.clone()).collect::<Vec<_>>();
+        assert_eq!(domains, [vec!["a.test", "www.a.test"], vec!["b.list.test"]]);
+        assert_eq!(acme[0].contacts, ["mailto:a@a.test"]);
+        assert_eq!(missing, ["*.wild.test", "127.0.0.1", "localhost", "off.test"]);
+    }
+
+    #[test]
+    fn acme_refuses_the_names_it_cannot_prove() {
+        for domain in ["'*.a.test'", "localhost", "'tls://a.test'"] {
+            let site = site(&format!(
+                "domains: a.test\ncertificate: {{acme: {{domains: [{domain}]}}}}"
+            ));
+            assert!(acme_certificates([&site].into_iter(), &[443], &Certificates::default()).is_err());
+        }
     }
 }

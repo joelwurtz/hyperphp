@@ -852,7 +852,7 @@ fn acme_certificate() {
     std::fs::write(
         dir.join("hyperphp.yaml"),
         format!(
-            "tls:\n  certificate:\n    acme:\n      domains: [hyperphp.test]\n      contacts: [mailto:test@example.com]\n      directory_url: https://localhost:{acme}/dir\n      ca: ca.pem\n      storage: storage\n"
+            "certificate:\n  acme:\n    contacts: [mailto:test@example.com]\n    directory_url: https://localhost:{acme}/dir\n    ca: ca.pem\n    storage: storage\nvirtual_hosts:\n- domains: [hyperphp.test, tcp://plain.test]\n- domains: other.test\n"
         ),
     )
     .unwrap();
@@ -871,14 +871,13 @@ fn acme_certificate() {
     let server = Server::start("process", &args);
 
     let deadline = Instant::now() + Duration::from_secs(30);
-    while !server.log().contains("got the certificate") && Instant::now() < deadline {
+    while !server.log().contains("got the certificate of other.test") && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert!(
-        server.log().contains("got the certificate of hyperphp.test"),
-        "{}",
-        server.log()
-    );
+    for domain in ["hyperphp.test", "other.test"] {
+        let got = format!("got the certificate of {domain}\n");
+        assert!(server.log().contains(&got), "{domain}: {}", server.log());
+    }
 
     // The certificate the authority signed, from its root.
     let root = Client::builder()
@@ -893,13 +892,13 @@ fn acme_certificate() {
     let client = Client::builder()
         .tls_certs_only([reqwest::Certificate::from_pem(root.as_bytes()).unwrap()])
         .resolve("hyperphp.test", format!("127.0.0.1:{tls}").parse().unwrap())
+        .resolve("other.test", format!("127.0.0.1:{tls}").parse().unwrap())
         .build()
         .unwrap();
-    let response = client
-        .get(format!("https://hyperphp.test:{tls}/static.txt"))
-        .send()
-        .unwrap();
-    assert_eq!(response.text().unwrap(), "hello static\n");
+    for domain in ["hyperphp.test", "other.test"] {
+        let response = client.get(format!("https://{domain}:{tls}/static.txt")).send().unwrap();
+        assert_eq!(response.text().unwrap(), "hello static\n", "{domain}");
+    }
     drop(server);
 
     // Started again, it serves the certificate of its storage.
@@ -1399,20 +1398,26 @@ fn a_wrong_configuration_stops_the_start() {
         ),
         ("path", "root: .\nroutes: [{php: false}]", "either `exact` or `prefix`"),
         ("header", "root: .\nheaders: {'a b': c}", "invalid header name"),
+        (
+            "acme",
+            "root: .\nlisten: 'tls://127.0.0.1:0'\ncertificate: {acme: true}",
+            "set `certificate.acme.domains`",
+        ),
+        (
+            "wildcard",
+            "root: .\nlisten: 'tls://127.0.0.1:0'\ncertificate: {acme: {domains: ['*.a.test']}}",
+            "ACME cannot get a certificate for `*.a.test`",
+        ),
     ] {
-        let dir = site_dir(&format!("wrong-{name}"), &[("hyperphp.yaml", config)]);
+        let config = match config.contains("listen:") {
+            true => config.to_owned(),
+            false => format!("listen: 127.0.0.1:0\n{config}"),
+        };
+        let dir = site_dir(&format!("wrong-{name}"), &[("hyperphp.yaml", &config)]);
         let output = Command::new(env!("CARGO_BIN_EXE_hyperphp"))
             // The name alone: the paths are still relative to its directory.
             .current_dir(&dir)
-            .args([
-                "-n",
-                "--listen",
-                "127.0.0.1:0",
-                "--workers",
-                "1",
-                "--config",
-                "hyperphp.yaml",
-            ])
+            .args(["-n", "--workers", "1", "--config", "hyperphp.yaml"])
             .output()
             .unwrap();
         let log = String::from_utf8_lossy(&output.stderr).into_owned() + &String::from_utf8_lossy(&output.stdout);

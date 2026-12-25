@@ -15,9 +15,9 @@ pub struct Local {
 
 /// The listeners of a domain: `tls://example.com:443` only the TLS ones on port 443.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ListenerMatch {
-    tls: Option<bool>,
-    port: Option<u16>,
+pub struct ListenerMatch {
+    pub tls: Option<bool>,
+    pub port: Option<u16>,
 }
 
 impl ListenerMatch {
@@ -32,15 +32,16 @@ impl ListenerMatch {
     }
 }
 
+/// The names of a domain, in ASCII and lower case.
 #[derive(Debug, PartialEq, Eq)]
-enum Name {
+pub enum Name {
     Exact(String),
     /// The domains under this one, at any depth: `*.example.com`.
     Under(String),
     Any,
 }
 
-fn parse_domain(value: &str) -> Result<(Name, ListenerMatch), String> {
+pub fn parse_domain(value: &str) -> Result<(Name, ListenerMatch), String> {
     let invalid = |reason: &str| format!("invalid domain `{value}`: {reason}");
     let (tls, rest) = if let Some(rest) = value.strip_prefix("tls://") {
         (Some(true), rest)

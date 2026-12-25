@@ -9,7 +9,7 @@ use serde::{
 };
 
 use super::units::{ByteSize, OneOrMany};
-use crate::{access_log::AccessLogConfig, compress::Levels};
+use crate::{access_log::AccessLogConfig, compress::Levels, tls::FileCertificate};
 
 /// Options over the ones of the level above.
 pub trait Merge {
@@ -185,6 +185,63 @@ pub struct SendfileOptions {
 
 merge!(SendfileOptions { header, roots });
 
+/// The `certificate` section: the certificates of the `tls://` listeners.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct CertificateOptions {
+    /// Certificates in files, one per entry: each serves the names it has.
+    pub file: Option<OneOrMany<FileCertificate>>,
+    /// Certificates from an ACME authority, for the domains of the virtual host.
+    pub acme: Toggle<AcmeOptions>,
+}
+
+impl CertificateOptions {
+    fn rebase(&mut self, path: &impl Fn(PathBuf) -> PathBuf) {
+        if let Some(files) = self.file.take() {
+            let files = files.into_vec().into_iter().map(|file| FileCertificate {
+                key: path(file.key),
+                certificates: OneOrMany::Many(file.certificates.into_vec().into_iter().map(path).collect()),
+            });
+            self.file = Some(OneOrMany::Many(files.collect()));
+        }
+        let acme = &mut self.acme.options;
+        acme.storage = acme.storage.take().map(path);
+        acme.ca = acme.ca.take().map(path);
+    }
+}
+
+/// The `certificate.acme` section.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct AcmeOptions {
+    /// The names of the certificate, instead of the domains of the virtual host. The default site
+    /// has no domains: it only gets a certificate for these.
+    pub domains: Option<Vec<String>>,
+    /// `mailto:` addresses the authority writes to about the certificates.
+    pub contacts: Option<Vec<String>>,
+    /// Let's Encrypt by default.
+    pub directory_url: Option<String>,
+    /// Where the account and the certificates stay between two starts: `/var/lib/hyperphp/acme` by
+    /// default.
+    pub storage: Option<PathBuf>,
+    /// The certificate of the authority, in PEM, when the system does not trust it (a test
+    /// authority, as Pebble).
+    pub ca: Option<PathBuf>,
+}
+
+impl Merge for AcmeOptions {
+    fn over(self, parent: &Self) -> Self {
+        Self {
+            // The ones of the parent have their certificate already.
+            domains: self.domains,
+            contacts: self.contacts.over(&parent.contacts),
+            directory_url: self.directory_url.over(&parent.directory_url),
+            storage: self.storage.over(&parent.storage),
+            ca: self.ca.over(&parent.ca),
+        }
+    }
+}
+
 /// The options of a site for some paths.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
@@ -231,6 +288,7 @@ pub struct VirtualHost {
     pub http: HttpOptions,
     pub headers: BTreeMap<String, String>,
     pub access_log: Toggle<Whole<AccessLogConfig>>,
+    pub certificate: CertificateOptions,
     pub routes: Vec<Route>,
 }
 
@@ -239,12 +297,19 @@ pub struct VirtualHost {
 pub struct Site {
     pub domains: Vec<String>,
     pub options: SiteOptions,
+    pub certificate: CertificateOptions,
     pub routes: Vec<(PathMatch, SiteOptions)>,
 }
 
 impl Site {
     /// The site with `options`, already over the ones of the level above.
-    pub fn new(options: SiteOptions, routes: Vec<Route>, path: &impl Fn(PathBuf) -> PathBuf) -> Self {
+    pub fn new(
+        options: SiteOptions,
+        mut certificate: CertificateOptions,
+        routes: Vec<Route>,
+        path: &impl Fn(PathBuf) -> PathBuf,
+    ) -> Self {
+        certificate.rebase(path);
         let routes = routes
             .into_iter()
             .map(|route| {
@@ -256,11 +321,13 @@ impl Site {
         Self {
             domains: Vec::new(),
             options,
+            certificate,
             routes,
         }
     }
 
-    pub fn virtual_host(host: VirtualHost, parent: &SiteOptions, path: &impl Fn(PathBuf) -> PathBuf) -> Self {
+    /// A virtual host takes what it does not set from `parent`, the default site.
+    pub fn virtual_host(host: VirtualHost, parent: &Self, path: &impl Fn(PathBuf) -> PathBuf) -> Self {
         let mut options = SiteOptions {
             root: host.root,
             php: host.php,
@@ -269,10 +336,11 @@ impl Site {
             access_log: host.access_log,
         };
         options.rebase(path);
-        Self {
-            domains: host.domains.map(OneOrMany::into_vec).unwrap_or_default(),
-            ..Self::new(options.over(parent), host.routes, path)
-        }
+        let mut site = Self::new(options.over(&parent.options), host.certificate, host.routes, path);
+        site.domains = host.domains.map(OneOrMany::into_vec).unwrap_or_default();
+        // The files of the parent serve their names already.
+        site.certificate.acme = site.certificate.acme.over(&parent.certificate.acme);
+        site
     }
 
     /// The options of the site, then the ones of its routes.
@@ -292,7 +360,12 @@ mod tests {
              headers: {A: parent, B: parent}\naccess_log: {output: file, path: /var/log/a.log}",
         )
         .unwrap();
-        Site::virtual_host(host, &parent.into_parts().1, &|p| PathBuf::from("/base").join(p))
+        let parent = Site {
+            options: parent.into_parts().1,
+            certificate: serde_yaml::from_str("acme: {domains: [parent.test], contacts: ['mailto:a@a.test']}").unwrap(),
+            ..Site::default()
+        };
+        Site::virtual_host(host, &parent, &|p| PathBuf::from("/base").join(p))
     }
 
     #[test]
@@ -313,6 +386,22 @@ mod tests {
         assert_eq!(route.php.options.index.as_deref(), Some("index.php"));
         assert_eq!(route.headers.len(), 3);
         assert_eq!(route.http.compress.options.0.unwrap().gzip, 6);
+    }
+
+    #[test]
+    fn a_virtual_host_takes_the_authority_but_not_the_names() {
+        let host = site("certificate: {acme: {storage: acme}}");
+        let acme = &host.certificate.acme;
+        assert_eq!(acme.enabled, Some(true));
+        assert_eq!(acme.options.domains, None);
+        assert_eq!(
+            acme.options.contacts.as_deref(),
+            Some(&["mailto:a@a.test".to_owned()][..])
+        );
+        assert_eq!(acme.options.storage.as_deref(), Some("/base/acme".as_ref()));
+
+        assert_eq!(site("certificate: {acme: false}").certificate.acme.enabled, Some(false));
+        assert_eq!(site("root: a").certificate.acme.enabled, Some(true));
     }
 
     #[test]

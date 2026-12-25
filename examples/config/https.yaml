@@ -6,20 +6,18 @@ listen: ["tls://:443", ":80"]
 root: /srv/app/public
 http: { compress: true }
 
-tls:
-  certificate:
-    acme:
-      domains: [example.com, www.example.com]
-      contacts: ["mailto:admin@example.com"]
-      storage: /var/lib/hyperphp/acme # keep it between two starts
-      # To try without the limits of the production:
-      # directory_url: https://acme-staging-v02.api.letsencrypt.org/directory
-    # Or with your own certificates, chosen by the names they have:
-    # file:
-    #   - { certificates: /etc/ssl/example.pem, key: /etc/ssl/example.key }
+certificate:
+  acme:
+    contacts: ["mailto:admin@example.com"]
+    storage: /var/lib/hyperphp/acme # keep it between two starts
+    # To try without the limits of the production:
+    # directory_url: https://acme-staging-v02.api.letsencrypt.org/directory
+  # Or with your own certificates, chosen by the names they have:
+  # file:
+  #   - { certificates: /etc/ssl/example.pem, key: /etc/ssl/example.key }
 
 virtual_hosts:
-  # Only over HTTPS: a browser ignores this header over HTTP.
+  # One certificate for both names. The header is only for HTTPS: a browser ignores it over HTTP.
   - domains: ["tls://example.com", "tls://www.example.com"]
     headers: { Strict-Transport-Security: "max-age=31536000" }
 
